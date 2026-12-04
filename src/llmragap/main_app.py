@@ -16,6 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CHAT_PAGE = Path(__file__).resolve().parent / "chat_gui.py"
 TEST_DATA_PAGE = Path(__file__).resolve().parent / "test_data_gui.py"
 SETTINGS_PAGE = Path(__file__).resolve().parent / "settings_gui.py"
+COST_PAGE = Path(__file__).resolve().parent / "cost_analysis_gui.py"
 
 load_dotenv(PROJECT_ROOT / ".env")
 
@@ -49,15 +50,24 @@ def api_error_message(response: httpx.Response) -> str:
     return detail or f"The API returned status {response.status_code}."
 
 
-def log_in(username: str) -> None:
-    """Mark the session as logged in; the rerun then shows the chat page instead of the login page."""
+def log_in(user: dict) -> None:
+    """Mark the session as logged in; the rerun then shows the chat page instead of the login page.
+
+    user: the API's login/sign-up response, {"user_id", "username"}. user_id (app_users.id
+    in Supabase) is the user's conversation thread in the chat memory (chat_gui.py).
+    """
     st.session_state.authenticated = True
-    st.session_state.username = username
+    st.session_state.user_id = user["user_id"]
+    st.session_state.username = user["username"]
     st.rerun()
 
 
 def log_out() -> None:
-    """Forget the login and this session's chat history; the rerun shows the login page."""
+    """Forget the login and this session's displayed chat; the rerun shows the login page.
+
+    The agent's memory of the conversation (thread = user_id) is kept, so the chat
+    continues after the next login.
+    """
     st.session_state.clear()
     st.rerun()
 
@@ -76,7 +86,7 @@ def login_form() -> None:
         if response is None:
             return
         if response.status_code == 200:
-            log_in(response.json()["username"])
+            log_in(response.json())
         elif response.status_code == 401:
             st.error("Incorrect username or password.")
         else:
@@ -104,7 +114,7 @@ def create_account_form() -> None:
             return
         if response.status_code == 201:
             st.success(f"Account **{response.json()['username']}** created. Logging you in...")
-            log_in(response.json()["username"])
+            log_in(response.json())
         elif response.status_code == 409:
             st.error("That username is already taken. Choose another one.")
         else:
@@ -132,6 +142,7 @@ if st.session_state.get("authenticated"):
     pages = [
         st.Page(CHAT_PAGE, title="Chatbot", icon=":material/smart_toy:", default=True),
         st.Page(TEST_DATA_PAGE, title="Test case generator", icon=":material/fact_check:"),
+        st.Page(COST_PAGE, title="Cost analysis", icon=":material/monitoring:"),
         st.Page(SETTINGS_PAGE, title="Settings", icon=":material/settings:"),
     ]
     position = "sidebar"

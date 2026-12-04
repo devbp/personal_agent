@@ -5,6 +5,7 @@ Endpoints:
     POST /auth/login                - check a username and password
     POST /auth/users                - create a user (admin key when REQUIRE_ADMIN_KEY)
     PUT  /sessions/{id}/cost        - save a chat session's running cost totals
+    GET  /users/{id}/session-costs  - a user's saved session costs, newest first
 
 Passwords are stored as bcrypt hashes in the app_users table. Supabase is reached with
 the service-role key, which stays on this server; the Streamlit app only talks to this API.
@@ -58,8 +59,12 @@ class LoginRequest(BaseModel):
 
 
 class LoginResponse(BaseModel):
-    """Returned after a successful login: the username as stored."""
+    """Returned after a successful login: the user's id (app_users.id) and username as stored.
 
+    The app uses user_id as the user's conversation thread in the chat memory.
+    """
+
+    user_id: int
     username: str
 
 
@@ -80,8 +85,9 @@ class CreateUserRequest(BaseModel):
 
 
 class CreateUserResponse(BaseModel):
-    """Returned after a user was created (201)."""
+    """Returned after a user was created (201): the new user's id and username."""
 
+    user_id: int
     username: str
 
 
@@ -111,6 +117,31 @@ class SessionCostResponse(BaseModel):
     session_id: uuid.UUID
     username: str
     total_usd: float
+
+
+class SessionCostRow(BaseModel):
+    """One stored session in GET /users/{user_id}/session-costs (amounts in USD)."""
+
+    session_id: uuid.UUID
+    started_at: datetime
+    updated_at: datetime
+    answers: int
+    tokens: int
+    agent_usd: float
+    search_usd: float
+    upload_files: int
+    upload_tokens: int
+    upload_usd: float
+    testgen_runs: int
+    testgen_tokens: int
+    testgen_usd: float
+    eval_runs: int
+    eval_tokens: int
+    eval_usd: float
+    total_usd: float
+
+
+MAX_SESSION_ROWS = 1000  # newest sessions returned by GET /users/{user_id}/session-costs
 
 
 @lru_cache
@@ -179,7 +210,7 @@ def login(body: LoginRequest) -> LoginResponse:
         result = (
             get_supabase()
             .table(USERS_TABLE)
-            .select("username, password_hash")
+            .select("id, username, password_hash")
             .eq("username", body.username)
             .limit(1)
             .execute()
@@ -202,7 +233,7 @@ def login(body: LoginRequest) -> LoginResponse:
     if not verify_password(body.password, stored.encode()):
         raise HTTPException(status_code=401, detail="Incorrect username or password.")
 
-    return LoginResponse(username=user["username"])
+    return LoginResponse(user_id=user["id"], username=user["username"])
 
 
 def require_admin_key(x_admin_key: str | None = Header(default=None)) -> None:
@@ -226,9 +257,11 @@ def require_admin_key(x_admin_key: str | None = Header(default=None)) -> None:
 def create_user(body: CreateUserRequest) -> CreateUserResponse:
     """Create a login user. Needs the X-Admin-Key header when REQUIRE_ADMIN_KEY is True."""
     try:
-        get_supabase().table(USERS_TABLE).insert(
+        # insert() returns the new row, so its generated id comes back without a second query.
+        created = get_supabase().table(USERS_TABLE).insert(
             {"username": body.username, "password_hash": hash_password(body.password)}
         ).execute()
+        user_id = created.data[0]["id"]
     except APIError as e:
         if e.code == "23505":  # Postgres unique_violation: the username is taken
             raise HTTPException(status_code=409, detail="Username already exists.") from None
@@ -238,7 +271,7 @@ def create_user(body: CreateUserRequest) -> CreateUserResponse:
         logger.exception("Creating user failed")
         raise HTTPException(status_code=503, detail="Could not create the user right now.") from None
 
-    return CreateUserResponse(username=body.username)
+    return CreateUserResponse(user_id=user_id, username=body.username)
 
 
 @app.put("/sessions/{session_id}/cost", response_model=SessionCostResponse)
@@ -277,3 +310,27 @@ def save_session_cost(session_id: uuid.UUID, body: SessionCostRequest) -> Sessio
 
     total = body.agent_usd + body.search_usd + body.upload_usd + body.testgen_usd + body.eval_usd
     return SessionCostResponse(session_id=session_id, username=body.username, total_usd=total)
+
+
+@app.get("/users/{user_id}/session-costs", response_model=list[SessionCostRow])
+def list_session_costs(user_id: int) -> list[SessionCostRow]:
+    """A user's stored session costs from the session_costs table, newest first
+    (at most MAX_SESSION_ROWS). Used by the cost analysis page (cost_analysis_gui.py).
+
+    Like PUT /sessions/{id}/cost, it trusts the caller (the Streamlit app) to pass the
+    logged-in user's id; the API has no login tokens yet.
+    """
+    try:
+        result = (
+            get_supabase()
+            .table(SESSION_COSTS_TABLE)
+            .select(", ".join(SessionCostRow.model_fields))
+            .eq("user_id", user_id)
+            .order("started_at", desc=True)
+            .limit(MAX_SESSION_ROWS)
+            .execute()
+        )
+    except Exception:
+        logger.exception("Reading session costs failed")
+        raise HTTPException(status_code=503, detail="Could not read the session costs right now.") from None
+    return [SessionCostRow.model_validate(row) for row in result.data]

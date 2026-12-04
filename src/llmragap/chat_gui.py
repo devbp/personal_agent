@@ -6,14 +6,29 @@ medicine questions (uploaded medicine documents) only; other questions are refus
 Each answer shows which tools the agent used.
 Adding documents and resetting collections is on the settings page (settings_gui.py).
 
+Conversation memory: a LangGraph checkpointer stores each conversation on the agent side,
+including the tool calls and retrieved passages, so every turn sends only the new
+question. The thread id is the logged-in user's id from Supabase (app_users.id), so each
+user has one conversation that continues after logging in again.
+The conversations are stored in a local SQLite file (SqliteSaver, CHAT_MEMORY_DB), so they
+also survive an app restart.
+st.session_state.messages is what the page displays and exports; it is rebuilt from the
+checkpointer when a session starts.
+
 Run:
     uv run streamlit run src/llmragap/chat_gui.py
 """
 
+import os
+import sqlite3
+import uuid
 from datetime import datetime
+from pathlib import Path
 
 import streamlit as st
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 from llmragap.agent_models import DEFAULT_AGENT_MODEL, default_index, list_agent_models
 from llmragap.app_resources import current_embedding_model, get_files_embeddings, get_files_embeddings_for
@@ -27,6 +42,10 @@ from llmragap.session_cost import (
     session_total_usd,
     show_cost_save_error,
 )
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# The chat memory database; set CHAT_MEMORY_DB in .env to keep it somewhere else.
+CHAT_MEMORY_DB = Path(os.getenv("CHAT_MEMORY_DB") or PROJECT_ROOT / "chat_memory.sqlite")
 
 
 class ChatApp:
@@ -46,9 +65,15 @@ class ChatApp:
     MAX_TOOL_OUTPUT_CHARS = 2000  # tool outputs longer than this are cut off in the UI
 
     def __init__(self):
-        """Create the per-session state on first run; search mode and model are set by the sidebar."""
+        """Create the per-session state on first run; search mode and model are set by the sidebar.
+
+        The displayed chat starts from what the agent remembers for this thread, so after
+        logging in again the earlier conversation is shown and continued.
+        """
+        if "chat_thread_id" not in st.session_state:
+            st.session_state.chat_thread_id = self.thread_id_for_session()
         if "messages" not in st.session_state:
-            st.session_state.messages = []
+            st.session_state.messages = self.history_from_memory(st.session_state.chat_thread_id)
         init_session_costs()  # upload_costs, chat_costs, session_id, ... (shared with other pages)
         self.selection_mode = DEFAULT_SELECTION_MODE
         self.agent_model = DEFAULT_AGENT_MODEL  # OpenRouter model id, set in the sidebar
@@ -66,37 +91,90 @@ class ChatApp:
         return get_files_embeddings()
 
     @staticmethod
+    @st.cache_resource
+    def get_checkpointer() -> SqliteSaver:
+        """Conversation memory for every chat session, keyed by thread id, in a local
+        SQLite file (CHAT_MEMORY_DB), so conversations survive an app restart.
+
+        One checkpointer shared by all cached agents and sessions, so switching the search
+        mode or the agent model mid-chat keeps the conversation. Streamlit runs each
+        session in its own thread, so the connection allows use from other threads
+        (check_same_thread=False); SqliteSaver serializes its own access with a lock.
+        WAL mode lets the file be read while a write is in progress.
+        """
+        CHAT_MEMORY_DB.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(CHAT_MEMORY_DB, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        saver = SqliteSaver(conn)
+        saver.setup()  # creates the checkpoint tables on first use
+        return saver
+
+    @staticmethod
     @st.cache_resource(max_entries=12)
     def get_agent(selection_mode: str, model: str, embedding_model: str) -> RagAgent:
         """Build one agent per search mode, chat model and embedding model
-        (kept for the most recent 12 combinations)."""
-        return RagAgent(get_files_embeddings_for(embedding_model), selection_mode, model=f"openrouter:{model}")
+        (kept for the most recent 12 combinations); all share the conversation memory."""
+        return RagAgent(
+            get_files_embeddings_for(embedding_model),
+            selection_mode,
+            model=f"openrouter:{model}",
+            checkpointer=ChatApp.get_checkpointer(),
+        )
 
-    # --- Agent ---
+    # --- Conversation memory ---
 
-    def run_agent(self) -> tuple[str, list[dict], dict]:
-        """Send the whole conversation to the agent; return (answer, tool steps, cost)."""
-        history = [{"role": m["role"], "content": m["content"]} for m in self.messages]
-        cost = ChatCostCallback()  # counts every model call in this run, including inside tools
-        # Document searches embed the query; measure that as the change in the embedding total.
-        # (The embeddings object is shared, so a simultaneous search in another tab could add to it.)
-        embeddings_before = self.get_vectors_embeddings().total_usage["cost_usd"]
-        agent = self.get_agent(self.selection_mode, self.agent_model, current_embedding_model())
-        result_messages = agent.agent.invoke(
-            {"messages": history}, config={"callbacks": [cost]}
-        )["messages"]
-        search_cost = self.get_vectors_embeddings().total_usage["cost_usd"] - embeddings_before
+    @staticmethod
+    def thread_id_for_session() -> str:
+        """The conversation thread: the logged-in user's id (app_users.id in Supabase).
 
-        # Only look at messages from this turn (after the conversation we sent).
-        new_messages = result_messages[len(history):]
-        tool_results = {m.tool_call_id: m for m in new_messages if isinstance(m, ToolMessage)}
+        One thread per user, so the conversation follows the user across log-outs, tabs
+        and browsers while the app runs. Without a login (page run on its own) each
+        browser session gets a random thread.
+        """
+        user_id = st.session_state.get("user_id")
+        return str(user_id) if user_id is not None else str(uuid.uuid4())
+
+    @classmethod
+    def history_from_memory(cls, thread_id: str) -> list[dict]:
+        """Rebuild the displayed chat from the messages the checkpointer holds for a thread.
+
+        A final answer (an AI message without tool calls) closes a turn; the question and
+        tool steps before it belong to that turn. The cost per answer isn't stored, so
+        restored answers have none. A blocked question was removed from memory, so its
+        refusal is shown without it.
+        """
+        saved = cls.get_checkpointer().get_tuple({"configurable": {"thread_id": thread_id}})
+        stored = saved.checkpoint["channel_values"].get("messages", []) if saved else []
+        history, turn = [], []
+        for message in stored:
+            turn.append(message)
+            if isinstance(message, AIMessage) and not message.tool_calls:
+                question = next((m for m in turn if isinstance(m, HumanMessage)), None)
+                if question is not None:
+                    history.append({"role": "user", "content": question.text})
+                history.append(
+                    {"role": "assistant", "content": message.text, "steps": cls.steps_from(turn), "cost": None}
+                )
+                turn = []
+        return history
+
+    @staticmethod
+    def steps_from(messages: list) -> list[dict]:
+        """The tool calls in one turn's messages, each with its input, output and retrieved chunks."""
+        tool_results = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
         steps = []
-        for m in new_messages:
+        for m in messages:
             if not isinstance(m, AIMessage):
                 continue
             for call in m.tool_calls:
                 result = tool_results.get(call["id"])
                 docs = (result.artifact if result else None) or []  # chunks returned by the search tool
+                # Restored from the checkpointer, the chunks come back as plain dicts.
+                docs = [
+                    Document(page_content=d["page_content"], metadata=d.get("metadata") or {})
+                    if isinstance(d, dict) else d
+                    for d in docs
+                ]
                 steps.append({
                     "tool": call["name"],
                     "input": call["args"],
@@ -106,7 +184,22 @@ class ChatApp:
                         for d in docs
                     ],
                 })
-        return result_messages[-1].text, steps, {**cost.as_dict(), "search_embedding_usd": search_cost}
+        return steps
+
+    # --- Agent ---
+
+    def run_agent(self, question: str) -> tuple[str, list[dict], dict]:
+        """Send the new question to the agent; it remembers the conversation itself
+        (checkpointer, thread = the user's id). Return (answer, tool steps, cost)."""
+        cost = ChatCostCallback()  # counts every model call in this run, including inside tools
+        # Document searches embed the query; measure that as the change in the embedding total.
+        # (The embeddings object is shared, so a simultaneous search in another tab could add to it.)
+        embeddings_before = self.get_vectors_embeddings().total_usage["cost_usd"]
+        agent = self.get_agent(self.selection_mode, self.agent_model, current_embedding_model())
+        new_messages = agent.chat(question, st.session_state.chat_thread_id, callbacks=[cost])
+        search_cost = self.get_vectors_embeddings().total_usage["cost_usd"] - embeddings_before
+        steps = self.steps_from(new_messages)
+        return new_messages[-1].text, steps, {**cost.as_dict(), "search_embedding_usd": search_cost}
 
     # --- UI parts ---
 
@@ -212,7 +305,12 @@ class ChatApp:
                 st.caption(f"{u['file']}: {u['chunks']} chunks · {self.format_cost(u)}")
 
     def clear_chat(self) -> None:
-        """Forget the conversation (costs stay) and rerun the page."""
+        """Forget the conversation (costs stay) and rerun the page.
+
+        The agent's memory of it (the user's thread) is deleted too, so the next question
+        starts a fresh conversation in the same thread.
+        """
+        self.get_checkpointer().delete_thread(st.session_state.chat_thread_id)
         st.session_state.messages = []
         st.session_state.pop("suggestion", None)  # so the old suggestion isn't asked again
         st.rerun()
@@ -315,7 +413,7 @@ class ChatApp:
         with st.chat_message("assistant"):
             try:
                 with st.spinner("Thinking..."):
-                    answer, steps, cost = self.run_agent()
+                    answer, steps, cost = self.run_agent(prompt)
             except Exception as e:
                 answer, steps, cost = f":red[Error: {e}]", [], None
             self.show_steps(steps)

@@ -22,8 +22,9 @@ from langchain.chat_models import init_chat_model
 from langchain.tools import tool
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.outputs import LLMResult
+from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from llmragap.beforegaurdrail import ContentFilterMiddleware, SafeGuardMiddleware
 from llmragap.safeguard import SafeGuard
@@ -103,8 +104,14 @@ class RagAgent:
         chunks_retrieved: int = DEFAULT_CHUNKS_RETRIEVED,
         require_search: bool = False,
         use_guard: bool = True,
+        checkpointer: BaseCheckpointSaver | None = None,
     ):
         """chunks_retrieved: how many chunks each search tool call returns.
+
+        checkpointer: conversation memory. With one, use chat(question, thread_id): the
+        agent keeps each thread's messages (questions, tool calls, retrieved passages,
+        answers) itself, so only the new question is sent. Without one (evaluation,
+        command line), every invoke() is a fresh single-question run.
 
         use_guard=True checks every new question for jailbreaks and prompt injection
         (SafeGuardMiddleware) before the agent runs.
@@ -121,6 +128,7 @@ class RagAgent:
         self.chunks_retrieved = chunks_retrieved
         self.require_search = require_search
         self.guard = SafeGuard() if use_guard else None
+        self.checkpointer = checkpointer
         self.chat_model = init_chat_model(model)
         self.agent = self._build_agent()
 
@@ -225,7 +233,34 @@ class RagAgent:
             tools=[search_law_docs, search_medicine_docs],
             system_prompt=self.SYSTEM_PROMPT,
             middleware=middleware,
+            checkpointer=self.checkpointer,
         )
+
+    def chat(self, question: str, thread_id: str, callbacks: list | None = None) -> list[BaseMessage]:
+        """Ask a question in a remembered conversation; return only this turn's new messages
+        (the question, tool calls, tool results, the answer last).
+
+        thread_id: one conversation; the checkpointer stores its messages under this id.
+        If the run fails, the messages it added are removed again, so a half-finished turn
+        (e.g. a tool call without its result) can't break the next question in the thread.
+        """
+        if self.checkpointer is None:
+            raise ValueError("chat() needs a RagAgent created with a checkpointer.")
+        config = {"configurable": {"thread_id": thread_id}, "callbacks": callbacks or []}
+        before = len(self.thread_messages(thread_id))
+        try:
+            messages = self.agent.invoke({"messages": [HumanMessage(question)]}, config)["messages"]
+        except Exception:
+            added = self.thread_messages(thread_id)[before:]
+            if added:
+                self.agent.update_state(config, {"messages": [RemoveMessage(id=m.id) for m in added]})
+            raise
+        return messages[before:]
+
+    def thread_messages(self, thread_id: str) -> list[BaseMessage]:
+        """Every message the checkpointer holds for a conversation (empty for a new one)."""
+        state = self.agent.get_state({"configurable": {"thread_id": thread_id}})
+        return state.values.get("messages", [])
 
     def invoke(self, question: str) -> dict:
         """Run the agent and return the full result, including tool calls and tool outputs."""

@@ -15,11 +15,25 @@ all laws share one collection, and each passage is labelled with its law.
   semantic, keyword (BM25) or hybrid search, and answers with citations. Questions
   the documents don't cover are refused. You can choose the chat model, and a side panel
   shows each search with its retrieved chunks and scores.
+- **Memory:** the agent remembers the conversation with a LangGraph checkpointer
+  (`SqliteSaver`, stored locally in `chat_memory.sqlite`; set `CHAT_MEMORY_DB` in `.env`
+  for another path), including its earlier searches and passages, so follow-ups like
+  "make it shorter" or "and for VVG?" work. Each turn sends only the new question. The
+  thread id is the logged-in user's Supabase id (`app_users.id`, returned by the login
+  API), so each user has one conversation that is shown again and continued after the
+  next login. Memory survives switching the model or search mode and restarting the
+  app, and is deleted by "Clear chat". Blocked questions are removed from memory,
+  and a failed turn is rolled back.
 - **Safety:** every chat message and every chunk of an uploaded PDF is checked for
   jailbreaks and prompt injection (see [Safety guard](#safety-guard)).
 - **Evaluation:** generate test cases from the stored chunks, then let DeepEval score the
   agent's answers (answer relevancy, faithfulness, contextual precision and recall).
-- **Costs:** embedding, chat and evaluation costs are shown in the app and saved per user.
+- **Costs:** embedding, chat and evaluation costs are shown in the app and saved per user
+  in Supabase (`session_costs`). The **Cost analysis** page reads them back through the
+  auth API (`GET /users/{user_id}/session-costs`) and shows, for the last 7, 30 or 90 days
+  or all time: total cost, sessions, average per session, cost per part (chat agent,
+  search and upload embeddings, test generation, evaluation), spend per day and every
+  session, with a CSV download.
 
 ## Architecture
 
@@ -111,7 +125,8 @@ blue = external services.
 | `src/llmragap/beforegaurdrail.py` | Agent middleware run before the agent: banned keywords and the SafeGuard check |
 | `src/llmragap/bm25_search.py` | BM25 keyword search |
 | `src/llmragap/main_app.py` | Login page and navigation between the app pages |
-| `src/llmragap/auth_api.py` | Login/sign-up API (Supabase) |
+| `src/llmragap/auth_api.py` | Login/sign-up and session cost API (Supabase) |
+| `src/llmragap/cost_analysis_gui.py` | Streamlit cost analysis: the user's saved session costs, charts and table |
 | `src/llmragap/chat_gui.py` | Streamlit chat: ask questions, choose the model, see searches and costs, export as PDF |
 | `src/llmragap/settings_gui.py` | Streamlit settings: choose the embedding model, upload PDFs, reset collections |
 | `src/llmragap/agent_models.py` | Lists the chat and embedding models available for the OpenRouter key |

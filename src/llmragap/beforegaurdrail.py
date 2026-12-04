@@ -4,13 +4,16 @@ ContentFilterMiddleware: free keyword filter (banned words, whole words only).
 SafeGuardMiddleware:     jailbreak / prompt-injection check (patterns + classifier, see safeguard.py).
 
 Both look only at the latest user message and, when they block it, return a fixed
-answer with jump_to="end", so the chat model and the search tools never run.
+answer with jump_to="end", so the chat model and the search tools never run. The blocked
+message is also removed from the conversation memory (checkpointer), so it can't reach
+the model in a later turn, when it is no longer the latest message and isn't checked again.
 """
 
 import re
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
+from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage
 from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
@@ -18,20 +21,27 @@ from llmragap.safeguard import SafeGuard
 
 
 def latest_question(state: AgentState):
-    """The latest user message. The chat sends the whole history on every turn, so only
-    the newest question is new; earlier ones were already checked."""
+    """The latest user message. The conversation memory holds the earlier turns too, so
+    only the newest question is new; earlier ones were already checked."""
     return next((m for m in reversed(state["messages"]) if m.type == "human"), None)
 
 
-def stop_with(answer: str) -> dict[str, Any]:
-    """End the run at once with this answer: no model call, no search."""
-    return {"messages": [{"role": "assistant", "content": answer}], "jump_to": "end"}
+def stop_with(answer: str, blocked: BaseMessage) -> dict[str, Any]:
+    """End the run at once with this answer: no model call, no search.
+
+    The blocked message is replaced by the answer in the agent state, so the stored
+    conversation never contains it.
+    """
+    return {
+        "messages": [RemoveMessage(id=blocked.id), AIMessage(answer)],
+        "jump_to": "end",
+    }
 
 
 class ContentFilterMiddleware(AgentMiddleware):
     """Deterministic guardrail: Block requests containing banned keywords.
 
-    Checks the LATEST user message: the chat sends the whole history on every turn,
+    Checks the LATEST user message: the conversation memory holds every earlier turn,
     so checking only the first message would let a banned word in a later question
     through. Keywords match whole words only ("hack" blocks "hack a server" but not
     "shackle"; "exploit" does not block "exploitation").
@@ -54,7 +64,10 @@ class ContentFilterMiddleware(AgentMiddleware):
 
         # Check for banned keywords (whole words)
         if self.pattern.search(last_question.text):
-            return stop_with("I cannot process requests containing inappropriate content. Please rephrase your request.")
+            return stop_with(
+                "I cannot process requests containing inappropriate content. Please rephrase your request.",
+                last_question,
+            )
 
         return None
 
@@ -90,8 +103,8 @@ class SafeGuardMiddleware(AgentMiddleware):
             verdict = self.guard.check(last_question.text, "user", config=get_config())
         except Exception as e:
             print(f"SafeGuard failed, message blocked: {e}")
-            return stop_with(self.UNAVAILABLE)
+            return stop_with(self.UNAVAILABLE, last_question)
         if verdict.blocked:
             print(f"SafeGuard blocked a message: {verdict.label} ({verdict.reason})")
-            return stop_with(self.BLOCKED)
+            return stop_with(self.BLOCKED, last_question)
         return None

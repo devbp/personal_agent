@@ -19,6 +19,9 @@ example_data/
 chroma_langchain_db/
 chroma.sqlite3
 
+# Chat memory (LangGraph SqliteSaver): users' conversations
+chat_memory.sqlite*
+
 # DeepEval run artifacts
 .deepeval/
 
