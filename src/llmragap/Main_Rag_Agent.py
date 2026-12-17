@@ -1,10 +1,10 @@
-"""The document-only RAG agent and its cost callback.
+"""The candidate's personal agent and its cost callback.
 
-RagAgent wraps a LangChain agent (create_agent) with two search tools:
-    search_law_docs       - one search over every uploaded German law (law_docs collection)
-    search_medicine_docs  - one search over the medicine documents (medicine_docs collection)
-The system prompt is in agent.md. Middleware blocks banned words and jailbreak/prompt
-injection attempts before the agent runs (beforegaurdrail.py).
+RagAgent wraps a LangChain agent (create_agent) that answers hiring managers' questions
+about the candidate (CANDIDATE_NAME in .env) using one search tool:
+    search_profile_docs - searches the candidate's documents (profile_docs collection)
+The system prompt is in agent.md. Middleware blocks jailbreak and prompt-injection
+attempts before the agent runs (beforegaurdrail.py).
 
 Storage and search are in files_embeddings.py. Run from the command line to ask sample
 questions against the documents already uploaded:
@@ -26,7 +26,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, RemoveMessage, To
 from langchain_core.outputs import LLMResult
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
-from llmragap.beforegaurdrail import ContentFilterMiddleware, SafeGuardMiddleware
+from llmragap.beforegaurdrail import SafeGuardMiddleware
 from llmragap.safeguard import SafeGuard
 
 # Storage and search live in files_embeddings.py; these names are re-exported here
@@ -35,14 +35,16 @@ from llmragap.files_embeddings import (  # noqa: F401
     DATA_DIR,
     DEFAULT_CHUNKS_RETRIEVED,
     DEFAULT_SELECTION_MODE,
-    LAW_COLLECTION,
-    MEDICINE_COLLECTION,
     PERSIST_DIR,
+    PROFILE_COLLECTION,
     SEARCH_MODES,
     FilesEmbeddings,
 )
 
-load_dotenv(find_dotenv())  # OPENROUTER_API_KEY from the project .env
+load_dotenv(find_dotenv())  # OPENROUTER_API_KEY and CANDIDATE_NAME from the project .env
+
+# The person the agent answers questions about, as it should be named in answers.
+CANDIDATE_NAME = os.getenv("CANDIDATE_NAME", "").strip() or "the candidate"
 
 
 class ChatCostCallback(BaseCallbackHandler):
@@ -84,17 +86,17 @@ class ChatCostCallback(BaseCallbackHandler):
 
 
 class RagAgent:
-    """A document-only agent (rules in agent.md):
+    """The candidate's personal agent for hiring managers (rules in agent.md):
 
-    - law questions       -> searches the law collection, which holds every uploaded
-                             German law (BGB, VVG, StGB, ...); each passage names its law
-    - medicine questions  -> searches the medicine collection
-    - follow-ups          -> reworks its previous answer without a new search
-    - anything else       -> refuses with a fixed message; never answers from its own knowledge
+    - questions about the candidate -> searches the candidate's documents, answers with citations
+    - job descriptions              -> lists matching evidence and gaps per requirement
+    - follow-ups                    -> reworks its previous answer without a new search
+    - anything else                 -> refuses with a fixed message; never answers from its own knowledge
     """
 
-    # The system prompt lives in agent.md next to this file, so it can be edited without touching code.
-    SYSTEM_PROMPT = (Path(__file__).resolve().parent / "agent.md").read_text(encoding="utf-8").strip()
+    # The system prompt lives in agent.md next to this file, so it can be edited without
+    # touching code. {candidate_name} in it is replaced with the candidate's name.
+    PROMPT_TEMPLATE = (Path(__file__).resolve().parent / "agent.md").read_text(encoding="utf-8").strip()
 
     def __init__(
         self,
@@ -105,8 +107,12 @@ class RagAgent:
         require_search: bool = False,
         use_guard: bool = True,
         checkpointer: BaseCheckpointSaver | None = None,
+        candidate_name: str = CANDIDATE_NAME,
     ):
         """chunks_retrieved: how many chunks each search tool call returns.
+
+        candidate_name: who the agent answers questions about (default: CANDIDATE_NAME
+        from .env); it is put into the system prompt.
 
         checkpointer: conversation memory. With one, use chat(question, thread_id): the
         agent keeps each thread's messages (questions, tool calls, retrieved passages,
@@ -129,6 +135,9 @@ class RagAgent:
         self.require_search = require_search
         self.guard = SafeGuard() if use_guard else None
         self.checkpointer = checkpointer
+        self.candidate_name = candidate_name
+        # str.replace, not str.format: the prompt may contain other braces.
+        self.system_prompt = self.PROMPT_TEMPLATE.replace("{candidate_name}", candidate_name)
         self.chat_model = init_chat_model(model)
         self.agent = self._build_agent()
 
@@ -138,7 +147,7 @@ class RagAgent:
 
     @staticmethod
     def citation(doc: Document) -> str:
-        """'englisch_vvg.pdf, p. 13' for a chunk.
+        """'cv.pdf, p. 2' for a chunk.
 
         Pages are stored 0-based (see load_pdf_pages), so add 1 to match the page number
         a PDF viewer shows.
@@ -147,17 +156,10 @@ class RagAgent:
         page = doc.metadata.get("page")
         return f"{file}, p. {page + 1}" if isinstance(page, int) else file
 
-    @staticmethod
-    def source_label(doc: Document) -> str:
-        """'BGB · englisch_bgb.pdf, p. 31' for a law chunk; just the citation otherwise."""
-        law = doc.metadata.get("law")
-        return f"{law} · {RagAgent.citation(doc)}" if law else RagAgent.citation(doc)
-
     @classmethod
     def passage_text(cls, doc: Document) -> str:
-        """One passage as the agent sees it: its citation, its law (if any), then the text."""
-        law = doc.metadata.get("law")
-        return f"Source: ({cls.citation(doc)})\n" + (f"Law: {law}\n" if law else "") + doc.page_content
+        """One passage as the agent sees it: its citation, then the text."""
+        return f"Source: ({cls.citation(doc)})\n{doc.page_content}"
 
     @classmethod
     def format_results(cls, results: list[Document]) -> str:
@@ -167,45 +169,28 @@ class RagAgent:
         return "\n\n---\n\n".join(cls.passage_text(doc) for doc in results)
 
     def _build_agent(self):
-        """Create the LangChain agent with its two search tools: laws and medicine."""
+        """Create the LangChain agent with its search tool over the candidate's documents."""
 
-        # response_format="content_and_artifact": each tool returns (text for the agent, the chunks).
+        # response_format="content_and_artifact": the tool returns (text for the agent, the chunks).
         # The agent only sees the text; the chat page and the evaluation read the chunks
         # (ToolMessage.artifact), e.g. to show them with their scores.
 
         @tool(parse_docstring=True, response_format="content_and_artifact")
-        def search_law_docs(query: str) -> tuple[str, list[Document]]:
-            """Search ALL uploaded German laws for passages relevant to a query.
+        def search_profile_docs(query: str) -> tuple[str, list[Document]]:
+            """Search the candidate's documents for passages relevant to a query.
 
-            One search covers every law in the documents, e.g. the Civil Code (BGB), the
-            Insurance Contract Act (VVG), the Criminal Code (StGB), the Road Traffic Act
-            (StVG) and any other uploaded law. Use it for every question about German law.
-
-            Args:
-                query: Search query, e.g. "When can a policyholder cancel the policy?",
-                    "general limitation period" or "section 242 StGB".
-
-            Returns:
-                The most relevant passages from all laws, each labelled with its file,
-                page number and law.
-            """
-            docs = self.search_collection(LAW_COLLECTION, query)
-            return self.format_results(docs), docs
-
-        @tool(parse_docstring=True, response_format="content_and_artifact")
-        def search_medicine_docs(query: str) -> tuple[str, list[Document]]:
-            """Search the medicine documents for passages relevant to a query.
-
-            Use this for questions about medicines and active substances: what they are
-            used for, dosage, side effects, interactions, contraindications and treatments.
+            The documents are the candidate's CV and other uploaded files, such as
+            certificates, references and project descriptions. Use it for every question
+            about the candidate's experience, skills, projects, education or background.
 
             Args:
-                query: Search query, e.g. "side effects of ibuprofen" or "maximum daily dose".
+                query: Search query, e.g. "Python experience", "most recent position",
+                    "education degree university" or "AWS certification".
 
             Returns:
                 The most relevant passages, each labelled with its file and page number.
             """
-            docs = self.search_collection(MEDICINE_COLLECTION, query)
+            docs = self.search_collection(PROFILE_COLLECTION, query)
             return self.format_results(docs), docs
 
         @wrap_model_call
@@ -219,10 +204,9 @@ class RagAgent:
                 request = request.override(tool_choice="any")  # OpenRouter: tool_choice="required"
             return handler(request)
 
-        # Middleware runs in list order: the filters first, so a blocked question never
-        # reaches the model or the search tools. The keyword filter is free; the SafeGuard
-        # (jailbreak / prompt injection) may call a small classifier model.
-        middleware = [ContentFilterMiddleware(banned_keywords=["hack", "exploit", "malware"])]
+        # Middleware runs in list order: the SafeGuard (jailbreak / prompt injection) first,
+        # so a blocked question never reaches the model or the search tool.
+        middleware = []
         if self.guard is not None:
             middleware.append(SafeGuardMiddleware(self.guard))
         if self.require_search:
@@ -230,8 +214,8 @@ class RagAgent:
 
         return create_agent(
             model=self.chat_model,
-            tools=[search_law_docs, search_medicine_docs],
-            system_prompt=self.SYSTEM_PROMPT,
+            tools=[search_profile_docs],
+            system_prompt=self.system_prompt,
             middleware=middleware,
             checkpointer=self.checkpointer,
         )
@@ -287,18 +271,17 @@ class RagAgent:
 if __name__ == "__main__":
     files = FilesEmbeddings()
 
-    # Documents are uploaded on the settings page; warn if a collection is still empty.
-    for collection_name in (LAW_COLLECTION, MEDICINE_COLLECTION):
-        if files.load_chroma_db(collection_name)._collection.count() == 0:
-            print(f"Note: '{collection_name}' is empty. Upload its PDFs on the settings page.")
+    # Documents are uploaded on the settings page; warn if the collection is still empty.
+    if files.load_chroma_db(PROFILE_COLLECTION)._collection.count() == 0:
+        print(f"Note: '{PROFILE_COLLECTION}' is empty. Upload the CV on the settings page.")
 
     selection_mode = RagAgent.ask_selection_mode()
-    print(f"Using {selection_mode} search.")
+    print(f"Using {selection_mode} search. Answering about {CANDIDATE_NAME}.")
     rag_agent = RagAgent(files, selection_mode)
 
     questions = [
-        "What is the standard limitation period under the Civil Code?",  # law search
-        "What is the capital of Nepal?",                                   # off-topic: refused
+        f"Summarize {CANDIDATE_NAME}'s work experience.",  # searches the documents
+        "What is the capital of Nepal?",                 # off-topic: refused
     ]
     for question in questions:
         print(f"\nQ: {question}")

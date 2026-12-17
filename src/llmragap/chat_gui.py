@@ -1,22 +1,25 @@
-"""Simple Streamlit chatbot for the RagAgent in Main_Rag_Agent.py.
+"""Public chat page: hiring managers ask the candidate's agent (Main_Rag_Agent.py) about
+the candidate (CANDIDATE_NAME in .env). Answers come only from the candidate's documents,
+with citations; other questions are refused (rules in agent.md).
 
-The agent answers German law questions (VVG, BGB and other uploaded German laws) and
-medicine questions (uploaded medicine documents) only; other questions are refused
-(rules in agent.md).
-Each answer shows which tools the agent used.
-Adding documents and resetting collections is on the settings page (settings_gui.py).
+Two views (there is no login):
+  - Visitors: a plain chat with the default model and search mode, at most
+    MAX_VISITOR_QUESTIONS questions per browser session, and no costs or debug details.
+  - The owner (OWNER_MODE=true in .env, see app_resources.owner_mode): also chooses the
+    search mode and model, and sees the tool calls, retrieved chunks and costs.
+    Documents are managed on the settings page.
 
 Conversation memory: a LangGraph checkpointer stores each conversation on the agent side,
 including the tool calls and retrieved passages, so every turn sends only the new
-question. The thread id is the logged-in user's id from Supabase (app_users.id), so each
-user has one conversation that continues after logging in again.
+question. Each visitor's browser session is its own thread; in owner mode the thread is
+"owner:<OWNER_USERNAME>", so the owner's conversation continues in every session.
 The conversations are stored in a local SQLite file (SqliteSaver, CHAT_MEMORY_DB), so they
 also survive an app restart.
 st.session_state.messages is what the page displays and exports; it is rebuilt from the
 checkpointer when a session starts.
 
 Run:
-    uv run streamlit run src/llmragap/chat_gui.py
+    uv run streamlit run src/llmragap/main_app.py   (or chat_gui.py on its own)
 """
 
 import os
@@ -31,10 +34,16 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from llmragap.agent_models import DEFAULT_AGENT_MODEL, default_index, list_agent_models
-from llmragap.app_resources import current_embedding_model, get_files_embeddings, get_files_embeddings_for
+from llmragap.app_resources import (
+    OWNER_USERNAME,
+    current_embedding_model,
+    get_files_embeddings,
+    get_files_embeddings_for,
+    owner_mode,
+)
 from llmragap.chat_export import build_chat_pdf
 from llmragap.files_embeddings import DEFAULT_SELECTION_MODE, SEARCH_MODES, FilesEmbeddings
-from llmragap.Main_Rag_Agent import ChatCostCallback, RagAgent
+from llmragap.Main_Rag_Agent import CANDIDATE_NAME, ChatCostCallback, RagAgent
 from llmragap.session_cost import (
     init_session_costs,
     money,
@@ -46,6 +55,9 @@ from llmragap.session_cost import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # The chat memory database; set CHAT_MEMORY_DB in .env to keep it somewhere else.
 CHAT_MEMORY_DB = Path(os.getenv("CHAT_MEMORY_DB") or PROJECT_ROOT / "chat_memory.sqlite")
+# Questions a visitor can ask per browser session: every answer costs model calls, and the
+# chat is public. A new browser session starts again at zero, so this is a soft limit.
+MAX_VISITOR_QUESTIONS = int(os.getenv("MAX_VISITOR_QUESTIONS", "30"))
 
 
 class ChatApp:
@@ -56,27 +68,35 @@ class ChatApp:
     agent) are cached with st.cache_resource.
     """
 
-    TITLE = "Law & medicine chatbot"
+    TITLE = f"Ask about {CANDIDATE_NAME}"
     SUGGESTIONS = {
-        ":blue[:material/gavel:] Limitation period": "What is the standard limitation period under the Civil Code?",
-        ":green[:material/policy:] Cancel insurance": "When can a policyholder cancel an insurance contract?",
-        ":orange[:material/medication:] Medicine side effects": "Which side effects are listed in the medicine documents?",
+        ":blue[:material/person:] Profile summary": f"Give me a short summary of {CANDIDATE_NAME}'s profile.",
+        ":green[:material/work:] Work experience": f"What is {CANDIDATE_NAME}'s most recent work experience?",
+        ":orange[:material/build:] Key skills": f"What are {CANDIDATE_NAME}'s key technical skills?",
+        ":violet[:material/school:] Education": f"What is {CANDIDATE_NAME}'s education?",
     }
     MAX_TOOL_OUTPUT_CHARS = 2000  # tool outputs longer than this are cut off in the UI
 
     def __init__(self):
         """Create the per-session state on first run; search mode and model are set by the sidebar.
 
-        The displayed chat starts from what the agent remembers for this thread, so after
-        logging in again the earlier conversation is shown and continued.
+        The displayed chat starts from what the agent remembers for this thread, so in
+        owner mode the owner's earlier conversation is shown and continued.
         """
         if "chat_thread_id" not in st.session_state:
             st.session_state.chat_thread_id = self.thread_id_for_session()
         if "messages" not in st.session_state:
             st.session_state.messages = self.history_from_memory(st.session_state.chat_thread_id)
+        if "questions_asked" not in st.session_state:
+            st.session_state.questions_asked = 0  # not reset by "Clear chat" (visitor limit)
         init_session_costs()  # upload_costs, chat_costs, session_id, ... (shared with other pages)
         self.selection_mode = DEFAULT_SELECTION_MODE
-        self.agent_model = DEFAULT_AGENT_MODEL  # OpenRouter model id, set in the sidebar
+        self.agent_model = DEFAULT_AGENT_MODEL  # OpenRouter model id; the owner can change it
+
+    @property
+    def is_owner(self) -> bool:
+        """True in owner mode (OWNER_MODE=true in .env); otherwise this is a visitor."""
+        return owner_mode()
 
     @property
     def messages(self) -> list[dict]:
@@ -125,14 +145,13 @@ class ChatApp:
 
     @staticmethod
     def thread_id_for_session() -> str:
-        """The conversation thread: the logged-in user's id (app_users.id in Supabase).
-
-        One thread per user, so the conversation follows the user across log-outs, tabs
-        and browsers while the app runs. Without a login (page run on its own) each
-        browser session gets a random thread.
+        """The conversation thread: in owner mode "owner:<OWNER_USERNAME>", so the owner's
+        conversation continues in every session; otherwise a random id, so every visitor's
+        browser session is a separate conversation.
         """
-        user_id = st.session_state.get("user_id")
-        return str(user_id) if user_id is not None else str(uuid.uuid4())
+        if owner_mode():
+            return f"owner:{OWNER_USERNAME or 'local'}"
+        return str(uuid.uuid4())
 
     @classmethod
     def history_from_memory(cls, thread_id: str) -> list[dict]:
@@ -180,7 +199,7 @@ class ChatApp:
                     "input": call["args"],
                     "output": result.text if result else "",
                     "chunks": [
-                        {"citation": RagAgent.source_label(d), "score": d.metadata.get("score"), "text": d.page_content}
+                        {"citation": RagAgent.citation(d), "score": d.metadata.get("score"), "text": d.page_content}
                         for d in docs
                     ],
                 })
@@ -205,30 +224,39 @@ class ChatApp:
 
     def render_header(self) -> None:
         """Page config, title and a caption saying what the chat can answer."""
-        # wide layout so the chat and the tools panel on the right both have room
-        st.set_page_config(page_title=self.TITLE, page_icon=":material/smart_toy:", layout="wide")
-        st.title(f":material/smart_toy: {self.TITLE}")
+        # The owner's wide layout leaves room for the tools panel next to the chat.
+        st.set_page_config(
+            page_title=self.TITLE, page_icon=":material/badge:", layout="wide" if self.is_owner else "centered"
+        )
+        st.title(f":material/badge: {self.TITLE}")
         st.caption(
-            "Ask about German law (insurance law, the Civil Code and any other uploaded German laws) "
-            "or your uploaded medicine documents. "
-            "Answers come only from these documents; other questions are not answered."
+            f"I'm {CANDIDATE_NAME}'s assistant. Ask about {CANDIDATE_NAME}'s experience, skills, "
+            "projects and education, or paste a job description to see how it matches. Answers "
+            f"come only from {CANDIDATE_NAME}'s CV and documents, with the source of each fact."
         )
 
     def render_sidebar(self) -> None:
-        """Sidebar controls: search mode, agent model, clear chat, PDF export and the session cost."""
+        """Sidebar: clear chat and PDF export for everyone; search mode, agent model and the
+        session cost for the owner only."""
         with st.sidebar:
-            self.selection_mode = st.segmented_control(
-                "Document search mode",
-                SEARCH_MODES,
-                default=DEFAULT_SELECTION_MODE,
-                required=True,
-            )
-            self.agent_model = self.select_agent_model()
+            if self.is_owner:
+                self.selection_mode = st.segmented_control(
+                    "Document search mode",
+                    SEARCH_MODES,
+                    default=DEFAULT_SELECTION_MODE,
+                    required=True,
+                )
+                self.agent_model = self.select_agent_model()
             if st.button("Clear chat", icon=":material/delete:", width="stretch"):
                 self.clear_chat()
             self.render_export_button()
-            st.divider()
-            self.render_cost_summary()
+            if self.is_owner:
+                st.divider()
+                self.render_cost_summary()
+            else:
+                st.caption(
+                    f"Answers can contain mistakes; please confirm important details with {CANDIDATE_NAME} directly."
+                )
 
     @staticmethod
     def select_agent_model() -> str:
@@ -239,8 +267,12 @@ class ChatApp:
     def render_export_button(self) -> None:
         """Download the chat history as a PDF. The PDF is only built when the button is clicked."""
         # The callable runs in a separate thread without access to st.session_state,
-        # so give it a copy of the messages as they are now.
-        messages = list(self.messages)
+        # so give it a copy of the messages as they are now. Visitors' PDFs hold only the
+        # questions and answers (with their sources), not tool calls or costs.
+        if self.is_owner:
+            messages = list(self.messages)
+        else:
+            messages = [{"role": m["role"], "content": m["content"]} for m in self.messages]
         st.download_button(
             "Export chat as PDF",
             data=lambda: build_chat_pdf(messages, self.TITLE),
@@ -250,7 +282,7 @@ class ChatApp:
             width="stretch",
             disabled=not messages,
             on_click="ignore",  # downloading doesn't need to rerun the page
-            help="Questions, answers with citations, tools used and cost per answer.",
+            help="Questions and answers with their sources.",
         )
 
     money = staticmethod(money)
@@ -379,14 +411,18 @@ class ChatApp:
         )
 
     def render_history(self) -> None:
-        """Redraw every message so far; answers also show their tool calls and cost line."""
+        """Redraw every message so far; for the owner, answers also show their tool calls and cost line."""
         for msg in self.messages:
             with st.chat_message(msg["role"]):
-                if msg["role"] == "assistant":
+                if msg["role"] == "assistant" and self.is_owner:
                     self.show_steps(msg.get("steps", []))
                 st.markdown(msg["content"])
-                if msg["role"] == "assistant":
+                if msg["role"] == "assistant" and self.is_owner:
                     self.show_message_cost(msg.get("cost"))
+
+    def visitor_limit_reached(self) -> bool:
+        """True when a visitor has used up MAX_VISITOR_QUESTIONS (the owner has no limit)."""
+        return not self.is_owner and st.session_state.questions_asked >= MAX_VISITOR_QUESTIONS
 
     def get_prompt(self, chat_area) -> str | None:
         """Return the typed question, or a picked suggestion while the chat is empty.
@@ -394,7 +430,16 @@ class ChatApp:
         The chat input stays at the top level so it remains pinned to the bottom of the page;
         the suggestion pills go in the chat column.
         """
-        prompt = st.chat_input("Ask a question", submit_mode="disable")
+        if self.visitor_limit_reached():
+            with chat_area:
+                st.info(
+                    f"You've reached the limit of {MAX_VISITOR_QUESTIONS} questions for this session. "
+                    f"Thank you for your interest; please contact {CANDIDATE_NAME} directly for more.",
+                    icon=":material/info:",
+                )
+            st.chat_input("Question limit reached", disabled=True)
+            return None
+        prompt = st.chat_input(f"Ask about {CANDIDATE_NAME}", submit_mode="disable")
         if not self.messages and not prompt:
             with chat_area:
                 picked = st.pills(
@@ -406,6 +451,7 @@ class ChatApp:
 
     def handle_prompt(self, prompt: str) -> None:
         """Show the question, ask the agent, show and store the answer."""
+        st.session_state.questions_asked += 1
         self.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
@@ -415,10 +461,15 @@ class ChatApp:
                 with st.spinner("Thinking..."):
                     answer, steps, cost = self.run_agent(prompt)
             except Exception as e:
-                answer, steps, cost = f":red[Error: {e}]", [], None
-            self.show_steps(steps)
+                print(f"Chat answer failed: {e!r}")
+                # Visitors don't see internal error details; the owner does.
+                detail = f": {e}" if self.is_owner else ". Please try again in a moment."
+                answer, steps, cost = f":red[Sorry, something went wrong{detail}]", [], None
+            if self.is_owner:
+                self.show_steps(steps)
             st.markdown(answer)
-            self.show_message_cost(cost)
+            if self.is_owner:
+                self.show_message_cost(cost)
 
         if cost:
             totals = st.session_state.chat_costs
@@ -436,9 +487,12 @@ class ChatApp:
         self.render_header()
         show_cost_save_error()
         self.render_sidebar()
-        chat_area, tools_area = st.columns([3, 1], gap="large")
-        with tools_area:
-            self.render_tool_panel()
+        if self.is_owner:  # the tools panel (searches and retrieved chunks) is for the owner
+            chat_area, tools_area = st.columns([3, 1], gap="large")
+            with tools_area:
+                self.render_tool_panel()
+        else:
+            chat_area = st.container()
         with chat_area:
             self.render_history()
         if prompt := self.get_prompt(chat_area):

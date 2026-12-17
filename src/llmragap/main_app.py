@@ -1,153 +1,53 @@
-"""Entry point: login page, then the RAG chat page (chat_gui.py) after a successful login.
+"""Entry point: the public chat for hiring managers, plus the owner's pages in owner mode.
 
-Run (with the auth API running, see auth_api.py):
+There is no login. Normally the app shows only the chat page (hiring managers need no
+account). With OWNER_MODE=true in .env, it also shows the owner's pages: Documents and
+settings, Test case generator and Cost analysis. Turn owner mode on only where just the
+owner can reach the app (e.g. on your own computer), and leave it off for the public app.
+
+Run (the auth API is needed for saving and showing costs, see auth_api.py):
     uv run streamlit run src/llmragap/main_app.py
 """
 
 import os
 from pathlib import Path
 
-import httpx
 import streamlit as st
 from dotenv import load_dotenv
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
+
+from llmragap.app_resources import OWNER_USERNAME, owner_mode  # noqa: E402  (after .env is loaded)
+
 CHAT_PAGE = Path(__file__).resolve().parent / "chat_gui.py"
 TEST_DATA_PAGE = Path(__file__).resolve().parent / "test_data_gui.py"
 SETTINGS_PAGE = Path(__file__).resolve().parent / "settings_gui.py"
 COST_PAGE = Path(__file__).resolve().parent / "cost_analysis_gui.py"
 
-load_dotenv(PROJECT_ROOT / ".env")
+CANDIDATE_NAME = os.getenv("CANDIDATE_NAME", "").strip() or "the candidate"
 
-AUTH_API_URL = os.getenv("AUTH_API_URL", "http://127.0.0.1:8000").rstrip("/")
+st.set_page_config(page_title=f"Ask about {CANDIDATE_NAME}", page_icon=":material/badge:")
 
-st.set_page_config(page_title="Law & medicine chatbot", page_icon=":material/smart_toy:")
+chat_page = st.Page(CHAT_PAGE, title=f"Ask about {CANDIDATE_NAME}", icon=":material/badge:", default=True)
 
-
-def call_auth_api(path: str, payload: dict, spinner_text: str = "Please wait...") -> httpx.Response | None:
-    """POST to the auth API (showing a spinner until it answers);
-    show an error and return None if it can't be reached."""
-    try:
-        with st.spinner(spinner_text):
-            return httpx.post(f"{AUTH_API_URL}{path}", json=payload, timeout=10)
-    except httpx.HTTPError:
-        st.error(f"Could not reach the login API at {AUTH_API_URL}. Is it running?")
-        return None
-
-
-def api_error_message(response: httpx.Response) -> str:
-    """Turn the API's error response into a readable message."""
-    try:
-        detail = response.json().get("detail")
-    except ValueError:
-        detail = None
-    if isinstance(detail, list):  # validation errors (422): one entry per invalid field
-        return " ".join(
-            f"{err['loc'][-1].capitalize()}: {err['msg'].removeprefix('Value error, ')}."
-            for err in detail
-        )
-    return detail or f"The API returned status {response.status_code}."
-
-
-def log_in(user: dict) -> None:
-    """Mark the session as logged in; the rerun then shows the chat page instead of the login page.
-
-    user: the API's login/sign-up response, {"user_id", "username"}. user_id (app_users.id
-    in Supabase) is the user's conversation thread in the chat memory (chat_gui.py).
-    """
-    st.session_state.authenticated = True
-    st.session_state.user_id = user["user_id"]
-    st.session_state.username = user["username"]
-    st.rerun()
-
-
-def log_out() -> None:
-    """Forget the login and this session's displayed chat; the rerun shows the login page.
-
-    The agent's memory of the conversation (thread = user_id) is kept, so the chat
-    continues after the next login.
-    """
-    st.session_state.clear()
-    st.rerun()
-
-
-def login_form() -> None:
-    """Username/password form; on success the session is marked as logged in."""
-    with st.form("login_form"):
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Log in", width="stretch")
-
-    if submitted:
-        response = call_auth_api(
-            "/auth/login", {"username": username, "password": password}, "Checking your username and password..."
-        )
-        if response is None:
-            return
-        if response.status_code == 200:
-            log_in(response.json())
-        elif response.status_code == 401:
-            st.error("Incorrect username or password.")
-        else:
-            st.error(f"Login failed: {api_error_message(response)}")
-
-
-def create_account_form() -> None:
-    """Sign-up form: checks the passwords match, creates the user via the API, then logs in."""
-    with st.form("create_account_form"):
-        username = st.text_input(
-            "Username", help="3–50 characters: letters, digits, dot, dash or underscore."
-        )
-        password = st.text_input("Password", type="password", help="At least 8 characters.")
-        confirm = st.text_input("Repeat password", type="password")
-        submitted = st.form_submit_button("Create account", width="stretch")
-
-    if submitted:
-        if password != confirm:
-            st.error("The passwords do not match.")
-            return
-        response = call_auth_api(
-            "/auth/users", {"username": username.strip(), "password": password}, "Creating your account..."
-        )
-        if response is None:
-            return
-        if response.status_code == 201:
-            st.success(f"Account **{response.json()['username']}** created. Logging you in...")
-            log_in(response.json())
-        elif response.status_code == 409:
-            st.error("That username is already taken. Choose another one.")
-        else:
-            st.error(f"Could not create the account. {api_error_message(response)}")
-
-
-def login_page() -> None:
-    """The only page shown before login: 'Log in' and 'Create account' tabs."""
-    st.title("Welcome")
-    login_tab, create_tab = st.tabs([":material/login: Log in", ":material/person_add: Create account"])
-    with login_tab:
-        login_form()
-    with create_tab:
-        create_account_form()
-
-
-# Only the pages this user may see are registered: the chat page doesn't exist
-# (not even by URL) until the login succeeded.
-if st.session_state.get("authenticated"):
+# Only the pages this app may show are registered: without owner mode, the owner's pages
+# don't exist (not even by URL).
+if owner_mode():
     with st.sidebar:
-        st.write(f"Signed in as **{st.session_state.get('username', '')}**")
-        if st.button("Log out", icon=":material/logout:", width="stretch"):
-            log_out()
-        st.divider()
-    pages = [
-        st.Page(CHAT_PAGE, title="Chatbot", icon=":material/smart_toy:", default=True),
-        st.Page(TEST_DATA_PAGE, title="Test case generator", icon=":material/fact_check:"),
-        st.Page(COST_PAGE, title="Cost analysis", icon=":material/monitoring:"),
-        st.Page(SETTINGS_PAGE, title="Settings", icon=":material/settings:"),
-    ]
-    position = "sidebar"
+        st.caption(
+            ":material/admin_panel_settings: Owner mode: only run it where just you can reach the app."
+        )
+        if not OWNER_USERNAME:
+            st.caption("Set OWNER_USERNAME in .env to save your session costs.")
+    pages = {
+        "": [chat_page],
+        "Owner": [
+            st.Page(SETTINGS_PAGE, title="Documents and settings", icon=":material/settings:"),
+            st.Page(TEST_DATA_PAGE, title="Test case generator", icon=":material/fact_check:"),
+            st.Page(COST_PAGE, title="Cost analysis", icon=":material/monitoring:"),
+        ],
+    }
+    st.navigation(pages, position="sidebar").run()
 else:
-    pages = [st.Page(login_page, title="Log in", icon=":material/login:", default=True)]
-    position = "hidden"
-
-st.navigation(pages, position=position).run()
+    st.navigation([chat_page], position="hidden").run()

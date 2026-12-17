@@ -2,7 +2,7 @@
 
 The totals live in st.session_state, so every page adds to the same session. After a
 change, save_session_cost() sends them to the auth API (session_costs table) for the
-logged-in user.
+owner (OWNER_USERNAME, in owner mode only).
 """
 
 import os
@@ -11,11 +11,13 @@ import uuid
 import httpx
 import streamlit as st
 
+from llmragap.app_resources import OWNER_USERNAME, owner_mode
+
 
 def init_session_costs() -> None:
     """Create the session's cost totals once (no-op on later reruns and pages)."""
     defaults = {
-        # Identifies this session's row in the session_costs table; a new login gets a new one.
+        # Identifies this session's row in the session_costs table; a new browser session gets a new one.
         "session_id": lambda: str(uuid.uuid4()),
         # One entry per embedded file: {"file", "collection", "chunks", "tokens", "cost_usd"}
         "upload_costs": list,
@@ -56,11 +58,11 @@ def session_total_usd() -> float:
 def save_session_cost() -> None:
     """Send this session's running cost totals to the auth API (session_costs table).
 
-    Only for logged-in users (the username comes from main_app.py); when a page runs on
-    its own there is no user, so nothing is saved. A failure is kept in
-    st.session_state.cost_save_error for show_cost_save_error(): the app keeps working.
+    Only in owner mode, under OWNER_USERNAME; visitors' sessions and owner mode without
+    OWNER_USERNAME save nothing. A failure is kept in st.session_state.cost_save_error for
+    show_cost_save_error(): the app keeps working.
     """
-    username = st.session_state.get("username")
+    username = OWNER_USERNAME if owner_mode() else ""
     if not username:
         return
     ss = st.session_state

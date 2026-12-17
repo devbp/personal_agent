@@ -1,9 +1,9 @@
-"""Evaluate the law RAG agent from Main_Rag_Agent.py with DeepEval.
+"""Evaluate the candidate agent from Main_Rag_Agent.py with DeepEval.
 
 Test cases are read from a JSON file containing a list of objects:
     [
       {"input": "the question to ask the agent",
-       "expected_output": "the correct answer, taken from the law PDFs"},
+       "expected_output": "the correct answer, taken from the candidate's documents"},
       ...
     ]
 
@@ -39,8 +39,8 @@ from llmragap.files_embeddings import DEFAULT_SELECTION_MODE, SEARCH_MODES, File
 from llmragap.Main_Rag_Agent import ChatCostCallback, RagAgent
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DEFAULT_INPUT_JSON = os.path.join(PROJECT_ROOT, "eval_data", "law_test_cases.json")
-DEFAULT_OUTPUT_JSON = os.path.join(PROJECT_ROOT, "eval_data", "law_eval_results.json")
+DEFAULT_INPUT_JSON = os.path.join(PROJECT_ROOT, "eval_data", "profile_docs_test_cases.json")
+DEFAULT_OUTPUT_JSON = os.path.join(PROJECT_ROOT, "eval_data", "profile_docs_eval_results.json")
 
 
 def dated_results_path(name: str) -> str:
@@ -118,7 +118,7 @@ class RagEvaluator:
 
         answer = messages[-1].text
         # The search tools return their chunks as the ToolMessage artifact (a list of
-        # Documents); each becomes the passage text the agent saw ("Source: ...", "Law: ...", text).
+        # Documents); each becomes the passage text the agent saw ("Source: ..." then the text).
         retrieved_chunks = [
             RagAgent.passage_text(doc)
             for msg in messages
@@ -257,13 +257,13 @@ class RagEvaluator:
 
 def main() -> None:
     """Command line: run a test-case JSON through the agent and save the scored results."""
-    parser = argparse.ArgumentParser(description="Evaluate the law RAG agent with DeepEval.")
+    parser = argparse.ArgumentParser(description="Evaluate the candidate agent with DeepEval.")
     parser.add_argument("--mode", choices=SEARCH_MODES, default=DEFAULT_SELECTION_MODE, help="search mode")
     parser.add_argument("--input", default=DEFAULT_INPUT_JSON, help="JSON list of {input, expected_output} test cases")
     parser.add_argument("--output", default=DEFAULT_OUTPUT_JSON, help="where to save the results JSON")
     args = parser.parse_args()
 
-    files = FilesEmbeddings()  # reads the collections filled on the settings page
+    files = FilesEmbeddings()  # reads the documents uploaded on the settings page
 
     # Every test case is about the documents, so the agent must search before answering.
     rag_agent = RagAgent(files, args.mode, require_search=True)

@@ -1,7 +1,8 @@
 """Streamlit page: generate RAG test cases from chunks already stored in Chroma, then run them.
 
 Uses the functions of generate_test_data_chroma.py (generate) and eval_rag.py (evaluate).
-Opened from main_app.py after login, or on its own:
+Shown by main_app.py in owner mode (OWNER_MODE=true in .env), or run on its own (also
+only in owner mode):
     uv run streamlit run src/llmragap/test_data_gui.py
 """
 
@@ -23,7 +24,7 @@ from llmragap.generate_test_data_chroma import (
     save_test_cases,
 )
 from llmragap.agent_models import default_index, list_agent_models
-from llmragap.app_resources import get_files_embeddings
+from llmragap.app_resources import OWNER_USERNAME, get_files_embeddings, owner_mode
 from llmragap.files_embeddings import DEFAULT_SELECTION_MODE, SEARCH_MODES
 from llmragap.Main_Rag_Agent import RagAgent
 from llmragap.session_cost import (
@@ -37,12 +38,12 @@ from llmragap.session_cost import (
 EVAL_DATA = PROJECT_ROOT / "eval_data"
 GENERATED = "generated"  # selectbox value for the test cases generated on this page
 
-COLLECTION_LABELS = {
-    "law_docs": "German laws",
-    "medicine_docs": "Medicine",
-}
+COLLECTION_LABELS = {"profile_docs": "Candidate documents"}
 
 st.set_page_config(page_title="Test case generator", page_icon=":material/fact_check:")
+if not owner_mode():  # main_app.py only shows this page in owner mode; also when run on its own
+    st.error("This page is only available in owner mode (OWNER_MODE=true in .env).")
+    st.stop()
 init_session_costs()  # same session totals as the chat page
 st.title("Test case generator")
 st.caption(
@@ -274,7 +275,7 @@ with st.sidebar, st.container(border=True):
         },
         hide_index=True,
     )
-    if st.session_state.get("username"):
+    if OWNER_USERNAME:
         st.caption("Saved to your session cost in the database.")
     else:
-        st.caption("Not logged in: costs are not saved to the database.")
+        st.caption("OWNER_USERNAME is not set in .env: costs are not saved to the database.")

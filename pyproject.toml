@@ -1,7 +1,7 @@
 [project]
 name = "llmragap"
 version = "0.1.0"
-description = "A minimal retrieval-augmented generation example"
+description = "A candidate's personal RAG agent that answers hiring managers from the candidate's CV and documents"
 readme = "README.md"
 authors = [
     { email = "toyou.dev@gmail.com" }

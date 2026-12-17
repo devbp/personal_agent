@@ -5,7 +5,10 @@ Endpoints:
     POST /auth/login                - check a username and password
     POST /auth/users                - create a user (admin key when REQUIRE_ADMIN_KEY)
     PUT  /sessions/{id}/cost        - save a chat session's running cost totals
-    GET  /users/{id}/session-costs  - a user's saved session costs, newest first
+    GET  /users/{username}/session-costs - a user's saved session costs, newest first
+
+The Streamlit app has no login any more (owner mode, see app_resources.owner_mode); it
+uses only the two cost endpoints. /auth/login and /auth/users remain for other clients.
 
 Passwords are stored as bcrypt hashes in the app_users table. Supabase is reached with
 the service-role key, which stays on this server; the Streamlit app only talks to this API.
@@ -120,7 +123,7 @@ class SessionCostResponse(BaseModel):
 
 
 class SessionCostRow(BaseModel):
-    """One stored session in GET /users/{user_id}/session-costs (amounts in USD)."""
+    """One stored session in GET /users/{username}/session-costs (amounts in USD)."""
 
     session_id: uuid.UUID
     started_at: datetime
@@ -141,7 +144,7 @@ class SessionCostRow(BaseModel):
     total_usd: float
 
 
-MAX_SESSION_ROWS = 1000  # newest sessions returned by GET /users/{user_id}/session-costs
+MAX_SESSION_ROWS = 1000  # newest sessions returned by GET /users/{username}/session-costs
 
 
 @lru_cache
@@ -312,24 +315,29 @@ def save_session_cost(session_id: uuid.UUID, body: SessionCostRequest) -> Sessio
     return SessionCostResponse(session_id=session_id, username=body.username, total_usd=total)
 
 
-@app.get("/users/{user_id}/session-costs", response_model=list[SessionCostRow])
-def list_session_costs(user_id: int) -> list[SessionCostRow]:
+@app.get("/users/{username}/session-costs", response_model=list[SessionCostRow])
+def list_session_costs(username: str) -> list[SessionCostRow]:
     """A user's stored session costs from the session_costs table, newest first
     (at most MAX_SESSION_ROWS). Used by the cost analysis page (cost_analysis_gui.py).
 
-    Like PUT /sessions/{id}/cost, it trusts the caller (the Streamlit app) to pass the
-    logged-in user's id; the API has no login tokens yet.
+    404 for an unknown username. Like PUT /sessions/{id}/cost, it trusts the caller (the
+    Streamlit app in owner mode) to pass the owner's username; the API has no tokens.
     """
     try:
+        db = get_supabase()
+        user = db.table(USERS_TABLE).select("id").eq("username", username).limit(1).execute()
+        if not user.data:
+            raise HTTPException(status_code=404, detail="Unknown user.")
         result = (
-            get_supabase()
-            .table(SESSION_COSTS_TABLE)
+            db.table(SESSION_COSTS_TABLE)
             .select(", ".join(SessionCostRow.model_fields))
-            .eq("user_id", user_id)
+            .eq("user_id", user.data[0]["id"])
             .order("started_at", desc=True)
             .limit(MAX_SESSION_ROWS)
             .execute()
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("Reading session costs failed")
         raise HTTPException(status_code=503, detail="Could not read the session costs right now.") from None

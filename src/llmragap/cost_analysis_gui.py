@@ -1,19 +1,20 @@
-"""Cost analysis page: the logged-in user's saved session costs from Supabase.
+"""Cost analysis page (owner mode only): the owner's saved session costs from Supabase.
 
-Reads the session_costs table through the auth API (GET /users/{user_id}/session-costs;
-the Supabase key stays on the API server) and shows the totals, the cost per part (chat
-agent, search and upload embeddings, test generation, evaluation), the spend per day and
-every session. Amounts are as billed by OpenRouter.
+Reads the session_costs table through the auth API (GET /users/{username}/session-costs
+for OWNER_USERNAME; the Supabase key stays on the API server) and shows the totals, the
+cost per part (chat agent, search and upload embeddings, test generation, evaluation), the
+spend per day and every session. Amounts are as billed by OpenRouter.
 
 Each session row holds that session's running totals; the current session is saved after
 every answer, upload or test run, so it is included (refresh to see its latest numbers).
 
-Run as part of the app (needs the login for the user id):
+Run as part of the app, with OWNER_MODE=true and OWNER_USERNAME in .env:
     uv run streamlit run src/llmragap/main_app.py
 """
 
 import os
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import altair as alt
 import httpx
@@ -21,6 +22,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import find_dotenv, load_dotenv
 
+from llmragap.app_resources import OWNER_USERNAME, owner_mode
 from llmragap.session_cost import money
 
 load_dotenv(find_dotenv())
@@ -42,12 +44,13 @@ USD = "$%.6f"  # table format: keeps tiny embedding costs visible
 
 
 @st.cache_data(ttl=60, show_spinner="Loading your costs...")
-def fetch_session_costs(user_id: int) -> pd.DataFrame:
+def fetch_session_costs(username: str) -> pd.DataFrame:
     """The user's sessions from the auth API, newest first (cached for a minute).
 
-    Raises httpx.HTTPError if the API can't be reached or answers with an error.
+    Raises httpx.HTTPError if the API can't be reached or answers with an error
+    (404 if the username is not in app_users).
     """
-    response = httpx.get(f"{AUTH_API_URL}/users/{user_id}/session-costs", timeout=10)
+    response = httpx.get(f"{AUTH_API_URL}/users/{quote(username, safe='')}/session-costs", timeout=10)
     response.raise_for_status()
     sessions = pd.DataFrame(response.json())
     if not sessions.empty:
@@ -192,9 +195,15 @@ def main() -> None:
     st.title(":material/monitoring: Cost analysis")
     st.caption("Your saved sessions from Supabase, as billed by OpenRouter.")
 
-    user_id = st.session_state.get("user_id")
-    if user_id is None:
-        st.info("Log in to see your cost analysis.", icon=":material/login:")
+    if not owner_mode():
+        st.error("The cost analysis is only available in owner mode (OWNER_MODE=true in .env).")
+        return
+    if not OWNER_USERNAME:
+        st.info(
+            "Set OWNER_USERNAME in .env to your account in Supabase (app_users) to save and see "
+            "your session costs.",
+            icon=":material/manage_accounts:",
+        )
         return
 
     period_col, refresh_col = st.columns([3, 1], vertical_alignment="bottom")
@@ -205,7 +214,13 @@ def main() -> None:
             fetch_session_costs.clear()
 
     try:
-        all_sessions = fetch_session_costs(user_id)
+        all_sessions = fetch_session_costs(OWNER_USERNAME)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            st.error(f"OWNER_USERNAME `{OWNER_USERNAME}` is not an account in Supabase (app_users).")
+        else:
+            st.error(f"Could not load your costs from the API at {AUTH_API_URL}: {e}", icon=":material/cloud_off:")
+        return
     except httpx.HTTPError as e:
         st.error(f"Could not load your costs from the API at {AUTH_API_URL}: {e}", icon=":material/cloud_off:")
         return

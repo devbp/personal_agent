@@ -1,15 +1,13 @@
 """Agent middleware that runs before the agent and can end a run early.
 
-ContentFilterMiddleware: free keyword filter (banned words, whole words only).
-SafeGuardMiddleware:     jailbreak / prompt-injection check (patterns + classifier, see safeguard.py).
+SafeGuardMiddleware: jailbreak / prompt-injection check (patterns + classifier, see safeguard.py).
 
-Both look only at the latest user message and, when they block it, return a fixed
-answer with jump_to="end", so the chat model and the search tools never run. The blocked
+It looks only at the latest user message and, when it blocks it, returns a fixed
+answer with jump_to="end", so the chat model and the search tool never run. The blocked
 message is also removed from the conversation memory (checkpointer), so it can't reach
 the model in a later turn, when it is no longer the latest message and isn't checked again.
 """
 
-import re
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
@@ -38,51 +36,17 @@ def stop_with(answer: str, blocked: BaseMessage) -> dict[str, Any]:
     }
 
 
-class ContentFilterMiddleware(AgentMiddleware):
-    """Deterministic guardrail: Block requests containing banned keywords.
-
-    Checks the LATEST user message: the conversation memory holds every earlier turn,
-    so checking only the first message would let a banned word in a later question
-    through. Keywords match whole words only ("hack" blocks "hack a server" but not
-    "shackle"; "exploit" does not block "exploitation").
-    """
-
-    def __init__(self, banned_keywords: list[str]):
-        """Compile the keywords into one case-insensitive, whole-word regex."""
-        super().__init__()
-        self.banned_keywords = [kw.lower() for kw in banned_keywords]
-        self.pattern = re.compile(
-            r"\b(?:" + "|".join(re.escape(kw) for kw in self.banned_keywords) + r")\b", re.IGNORECASE
-        )
-
-    @hook_config(can_jump_to=["end"])
-    def before_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-        """End the run with a refusal if the latest question has a banned word; else None (continue)."""
-        last_question = latest_question(state)
-        if last_question is None:
-            return None
-
-        # Check for banned keywords (whole words)
-        if self.pattern.search(last_question.text):
-            return stop_with(
-                "I cannot process requests containing inappropriate content. Please rephrase your request.",
-                last_question,
-            )
-
-        return None
-
-
 class SafeGuardMiddleware(AgentMiddleware):
     """Blocks jailbreaks and prompt injection in the latest user message (see safeguard.py).
 
     Runs before the agent, so a blocked message never reaches the chat model or the search
-    tools. If the safety check itself fails (network or model error), the message is blocked
+    tool. If the safety check itself fails (network or model error), the message is blocked
     too: an attack must not get through just because the check was unavailable.
     """
 
     BLOCKED = (
         "I can't process this message: it looks like an attempt to change or get around my "
-        "instructions. Please ask a question about the law or medicine documents."
+        "instructions. Please ask a question about the candidate's background."
     )
     UNAVAILABLE = "The safety check is unavailable right now, so your message was not processed. Please try again."
 

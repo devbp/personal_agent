@@ -1,7 +1,8 @@
-"""Streamlit settings page: choose the embedding model, add PDFs to a Chroma collection,
-or reset a collection.
+"""Streamlit settings page (owner only): choose the embedding model, add the candidate's
+PDFs (CV, certificates, references, ...) to the profile collection, or reset it.
 
-Opened from main_app.py after login, or on its own:
+Shown by main_app.py in owner mode (OWNER_MODE=true in .env), or run on its own (also
+only in owner mode):
     uv run streamlit run src/llmragap/settings_gui.py
 """
 
@@ -11,8 +12,8 @@ from collections import Counter
 import streamlit as st
 
 from llmragap.agent_models import default_index, list_embedding_models
-from llmragap.app_resources import COLLECTIONS, EMBEDDING_MODEL_KEY, current_embedding_model, get_files_embeddings
-from llmragap.files_embeddings import DEFAULT_EMBEDDING_MODEL, LAW_COLLECTION, law_name_from_file
+from llmragap.app_resources import EMBEDDING_MODEL_KEY, current_embedding_model, get_files_embeddings, owner_mode
+from llmragap.files_embeddings import DEFAULT_EMBEDDING_MODEL, PROFILE_COLLECTION
 from llmragap.session_cost import init_session_costs, money, save_session_cost, show_cost_save_error
 
 EMBEDDING_WIDGET_KEY = "embedding_model_select"  # the selectbox's own key
@@ -52,17 +53,16 @@ def render_embedding_model() -> None:
     )
 
     vectors = get_files_embeddings()
-    st.caption("Chroma collections: " + ", ".join(f"`{vectors.chroma_name(c)}`" for c in COLLECTIONS.values()))
+    st.caption(f"Chroma collection: `{vectors.chroma_name(PROFILE_COLLECTION)}`")
 
-    empty = [label for label, name in COLLECTIONS.items() if chunk_count(name) == 0]
-    if empty:
+    if chunk_count(PROFILE_COLLECTION) == 0:
         st.info(
-            f"No documents are embedded with this model yet for: {', '.join(empty)}. "
-            "Upload their PDFs under **Add documents** below; the chat can't find them until then."
+            "No documents are embedded with this model yet. Upload the CV and other documents "
+            "under **Add documents** below; the chat can't answer until then."
         )
 
 
-# ---------- collections overview ----------
+# ---------- collection overview ----------
 
 
 def chunk_count(collection_name: str) -> int | None:
@@ -74,24 +74,25 @@ def chunk_count(collection_name: str) -> int | None:
 
 
 def render_overview() -> None:
-    """Chunk count per collection, plus the chunks per law in the law collection."""
-    st.subheader("Collections")
+    """How many chunks are stored, in total and per document."""
+    st.subheader("Stored documents")
     st.caption(f"Chunks stored with `{current_embedding_model()}`")
-    counts = {label: chunk_count(name) for label, name in COLLECTIONS.items()}
-    for col, (label, count) in zip(st.columns(len(counts)), counts.items()):
-        col.metric(label, "?" if count is None else f"{count:,}", help="Chunks stored", border=True)
-    laws = chunks_per_law()
-    if laws:
-        st.caption("German laws: " + " · ".join(f"**{law}** {n:,}" for law, n in laws.items()))
+    count = chunk_count(PROFILE_COLLECTION)
+    files = chunks_per_file()
+    total_col, files_col = st.columns(2)
+    total_col.metric("Chunks", "?" if count is None else f"{count:,}", border=True)
+    files_col.metric("Documents", f"{len(files):,}", border=True)
+    if files:
+        st.table({"Document": list(files), "Chunks": list(files.values())}, hide_index=True)
 
 
-def chunks_per_law() -> dict[str, int]:
-    """How many chunks of each law are in the law collection, largest first."""
+def chunks_per_file() -> dict[str, int]:
+    """How many chunks of each uploaded file are stored, largest first."""
     try:
-        metadatas = get_files_embeddings().load_chroma_db(LAW_COLLECTION).get(include=["metadatas"])["metadatas"]
+        metadatas = get_files_embeddings().load_chroma_db(PROFILE_COLLECTION).get(include=["metadatas"])["metadatas"]
     except Exception:
         return {}
-    return dict(Counter((m or {}).get("law", "unknown") for m in metadatas).most_common())
+    return dict(Counter(os.path.basename((m or {}).get("source", "unknown")) for m in metadatas).most_common())
 
 
 # ---------- adding files ----------
@@ -126,10 +127,9 @@ def show_blocked_chunks(container, name: str, blocked: list[dict]) -> None:
             st.text(b["text"])
 
 
-def add_files(uploads, collection_name: str, replace: bool, law: str = "", safety_check: bool = True) -> None:
+def add_files(uploads, collection_name: str, replace: bool, safety_check: bool = True) -> None:
     """Embed each uploaded PDF into the collection and report what happened.
 
-    law: law name for the law collection; empty = guessed from each file name.
     safety_check: check chunks for prompt injection before embedding them."""
     vectors = get_files_embeddings()
     n_files = len(uploads)
@@ -158,11 +158,11 @@ def add_files(uploads, collection_name: str, replace: bool, law: str = "", safet
             file_path = save_upload(upload)
             if replace:
                 count = vectors.update_document(
-                    collection_name, file_path, progress=show_progress, law=law, safety_check=safety_check
+                    collection_name, file_path, progress=show_progress, safety_check=safety_check
                 )
             else:
                 count = vectors.add_document(
-                    collection_name, file_path, progress=show_progress, law=law, safety_check=safety_check
+                    collection_name, file_path, progress=show_progress, safety_check=safety_check
                 )
         except Exception as e:
             totals["failed"] += 1
@@ -179,12 +179,8 @@ def add_files(uploads, collection_name: str, replace: bool, law: str = "", safet
                 totals["tokens"] += usage["tokens"]
                 totals["cost_usd"] += usage["cost_usd"]
                 action = "stored" if replace else "added"
-                law_note = f" as law **{law.strip() or law_name_from_file(name)}**" if collection_name == LAW_COLLECTION else ""
                 check_note = "" if safety_check else " · not safety-checked"
-                results.success(
-                    f"{name}: {count} chunks {action} in '{collection_name}'{law_note} "
-                    f"({format_cost(usage)}){check_note}."
-                )
+                results.success(f"{name}: {count} chunks {action} ({format_cost(usage)}){check_note}.")
                 st.session_state.upload_costs.append(
                     {"file": name, "collection": collection_name, "chunks": count, **usage}
                 )
@@ -205,22 +201,18 @@ def add_files(uploads, collection_name: str, replace: bool, law: str = "", safet
 
 
 def render_upload_form() -> None:
-    """Upload form (files, collection, law name, replace, safety check) and this session's uploads."""
+    """Upload form (files, replace, safety check) and this session's uploads."""
     st.subheader("Add documents")
+    st.caption(
+        "Upload the CV and anything else hiring managers may ask about: certificates, "
+        "references, project descriptions, publications. File names appear in citations."
+    )
     with st.form("upload_form", clear_on_submit=True):
         uploads = st.file_uploader(
             "PDF files",
             type="pdf",
             accept_multiple_files=True,
             help="Select or drop several PDFs at once; they are embedded one after another.",
-        )
-        collection_label = st.selectbox("Collection", list(COLLECTIONS))
-        law = st.text_input(
-            "Law name (German laws only, optional)",
-            placeholder="e.g. BGB, StGB, Mietrecht",
-            help="Stored with every chunk and shown in answers. Leave empty to take it from the "
-            "file name: 'englisch_bgb.pdf' becomes BGB, 'German_Criminal_Code.pdf' becomes StGB. "
-            "With several files, leave it empty so each file gets its own name.",
         )
         replace = st.checkbox(
             "Replace if already stored",
@@ -241,14 +233,14 @@ def render_upload_form() -> None:
         if not uploads:
             st.warning("Choose at least one PDF first.")
         else:
-            add_files(uploads, COLLECTIONS[collection_label], replace, law, safety_check)
+            add_files(uploads, PROFILE_COLLECTION, replace, safety_check)
 
     uploads_done = st.session_state.upload_costs
     if uploads_done:
         total = {"tokens": sum(u["tokens"] for u in uploads_done), "cost_usd": sum(u["cost_usd"] for u in uploads_done)}
         with st.expander(f"Uploaded this session: {plural(len(uploads_done), 'file')} · {format_cost(total)}"):
             for u in reversed(uploads_done):  # latest first
-                st.caption(f"{u['file']} → {u['collection']}: {u['chunks']} chunks · {format_cost(u)}")
+                st.caption(f"{u['file']}: {u['chunks']} chunks · {format_cost(u)}")
 
 
 # ---------- resetting a collection ----------
@@ -265,34 +257,36 @@ def reset_collection(collection_name: str) -> None:
 
 
 def render_reset_form() -> None:
-    """Form that empties a whole collection, guarded by a confirmation checkbox."""
-    st.subheader("Reset collection")
-    st.caption("Deletes every chunk in the collection. The PDF files themselves are kept.")
+    """Form that empties the profile collection, guarded by a confirmation checkbox."""
+    st.subheader("Reset documents")
+    st.caption("Deletes every stored chunk, so the chat knows nothing until you upload again. The PDF files themselves are kept.")
     with st.form("reset_form", clear_on_submit=True):
-        collection_label = st.selectbox("Collection to reset", list(COLLECTIONS))
-        confirmed = st.checkbox("I understand this deletes all chunks in the collection")
+        confirmed = st.checkbox("I understand this deletes all stored chunks")
         submitted = st.form_submit_button(
             "Reset collection", icon=":material/delete_forever:", type="primary", width="stretch"
         )
 
     if submitted:
         if not confirmed:
-            st.warning("Tick the confirmation box to reset the collection.")
+            st.warning("Tick the confirmation box to reset the documents.")
         else:
-            reset_collection(COLLECTIONS[collection_label])
+            reset_collection(PROFILE_COLLECTION)
 
 
 # ---------- page ----------
 
 st.set_page_config(page_title="Settings", page_icon=":material/settings:")
+if not owner_mode():  # main_app.py only shows this page in owner mode; also when run on its own
+    st.error("This page is only available in owner mode (OWNER_MODE=true in .env).")
+    st.stop()
 init_session_costs()  # upload costs are part of the session cost
 show_cost_save_error()
-st.title(":material/settings: Vector Database Settings")
+st.title(":material/settings: Documents and settings")
 
 render_embedding_model()
 st.divider()
 
-add_tab, reset_tab = st.tabs([":material/upload_file: Add documents", ":material/delete_forever: Reset collection"])
+add_tab, reset_tab = st.tabs([":material/upload_file: Add documents", ":material/delete_forever: Reset documents"])
 with add_tab:
     render_upload_form()
 with reset_tab:

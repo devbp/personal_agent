@@ -11,6 +11,7 @@ import re
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TypeAlias
 
 import chromadb
@@ -27,55 +28,17 @@ from llmragap.safeguard import SafeGuard
 
 load_dotenv(find_dotenv())  # OPENROUTER_API_KEY from the project .env
 
-PERSIST_DIR = "C:\\Users\\Lenovo\\Downloads\\llmragap\\chroma_langchain_db"
-DATA_DIR = "C:\\Users\\Lenovo\\Downloads\\llmragap\\example_data"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PERSIST_DIR = str(PROJECT_ROOT / "chroma_langchain_db")  # Chroma database (not in git)
+DATA_DIR = str(PROJECT_ROOT / "example_data")  # uploaded PDFs are saved here (not in git)
 
-# One collection per document set, all inside the same Chroma database folder.
-# They are filled by uploading PDFs on the settings page.
-# All German laws share one collection; each chunk's "law" metadata says which law it is
-# (see law_name_from_file), so one search covers every law.
-LAW_COLLECTION = "law_docs"
-MEDICINE_COLLECTION = "medicine_docs"  # drug leaflets, guidelines, ...
+# The candidate's documents (CV, certificates, references, project descriptions, ...),
+# all in one collection, filled by uploading PDFs on the settings page.
+PROFILE_COLLECTION = "profile_docs"
 
-# Law abbreviations recognised in file names ("englisch_bgb.pdf" -> "BGB").
-KNOWN_LAWS = (
-    "BGB", "VVG", "StGB", "StPO", "StVG", "StVO", "HGB", "GmbHG", "AktG", "GG", "ZPO", "InsO",
-    "UrhG", "EStG", "UStG", "BetrVG", "KSchG", "ArbZG", "BUrlG", "AGG", "BDSG", "VwVfG", "SGB",
-    "AufenthG", "AsylG", "StAG", "WEG", "BauGB", "OWiG", "TKG", "GWB", "UWG", "MarkenG", "PatG",
-)
-# English titles recognised in file names ("German_Criminal_Code.pdf" -> "StGB").
-LAW_TITLES = {
-    "insurance contract act": "VVG",
-    "code of civil procedure": "ZPO",
-    "code of criminal procedure": "StPO",
-    "civil code": "BGB",
-    "criminal code": "StGB",
-    "commercial code": "HGB",
-    "basic law": "GG",
-    "road traffic act": "StVG",
-}
-
-
-def law_name_from_file(file_path: str) -> str:
-    """Guess which law a PDF holds from its file name, e.g. "englisch_stgb.pdf" -> "StGB".
-
-    Falls back to the file name without extension ("my_tenancy_law.pdf" -> "my tenancy law").
-    """
-    stem = os.path.splitext(os.path.basename(file_path))[0]
-    tokens = [t for t in re.split(r"[^A-Za-z]+", stem) if t]
-    known = {law.lower(): law for law in KNOWN_LAWS}
-    for token in tokens:
-        if token.lower() in known:
-            return known[token.lower()]
-    words = " ".join(tokens).lower()
-    for title, law in LAW_TITLES.items():
-        if title in words:
-            return law
-    return re.sub(r"[_\s]+", " ", stem).strip()
-
-# How the search tools find passages. The user picks one:
+# How the search tool finds passages:
 #   "semantic" - embedding similarity (finds passages with the same meaning)
-#   "keyword"  - BM25 keyword match (finds exact terms like "section 40")
+#   "keyword"  - BM25 keyword match (finds exact terms like "Kubernetes" or "AWS")
 #   "hybrid"   - both, merged with reciprocal rank fusion
 SEARCH_MODES = ("semantic", "keyword", "hybrid")
 DEFAULT_SELECTION_MODE = "hybrid"
@@ -187,8 +150,8 @@ class FilesEmbeddings:
     def chroma_name(self, collection_name: str) -> str:
         """The Chroma collection that holds this collection's chunks for this embedding model.
 
-        "law_docs" with the default model -> "law_docs";
-        with "qwen/qwen3-embedding-8b"    -> "law_docs__qwen-qwen3-embedding-8b".
+        "profile_docs" with the default model -> "profile_docs";
+        with "qwen/qwen3-embedding-8b"        -> "profile_docs__qwen-qwen3-embedding-8b".
         """
         if self.embedding_model == DEFAULT_EMBEDDING_MODEL:
             return collection_name
@@ -241,19 +204,9 @@ class FilesEmbeddings:
         """Load a PDF and split it into overlapping chunks."""
         return self.text_splitter.split_documents(self.load_pdf_pages(file_path))
 
-    def split_for(self, collection_name: str, file_path: str, law: str | None = None) -> list[Document]:
-        """Split a PDF for a collection. Chunks for the law collection get a "law" label:
-        the given name, or one guessed from the file name (law_name_from_file)."""
-        splits = self.split_pdf(file_path)
-        if collection_name == LAW_COLLECTION:
-            law = (law or "").strip() or law_name_from_file(file_path)
-            for doc in splits:
-                doc.metadata["law"] = law
-        return splits
-
     @staticmethod
     def make_chunk_ids(file_path: str, splits: list[Document]) -> list[str]:
-        """Give each chunk a stable ID like "englisch_vvg.pdf::chunk-12".
+        """Give each chunk a stable ID like "cv.pdf::chunk-12".
 
         The same file always produces the same IDs, which lets update_documents()
         overwrite a file's chunks in place.
@@ -325,16 +278,14 @@ class FilesEmbeddings:
         file_path: str,
         collection_name: str,
         progress: ProgressCallback | None = None,
-        law: str | None = None,
         safety_check: bool = True,
     ) -> Chroma:
         """Load a PDF, split it into chunks, embed them and store them in the given collection.
 
-        law: law name for the law collection (default: guessed from the file name).
         safety_check=False skips the prompt-injection check.
         Chunks the guard flags as prompt injection are not stored (see last_blocked_chunks).
         """
-        all_splits = self.split_for(collection_name, file_path, law)
+        all_splits = self.split_pdf(file_path)
         vector_store = self.load_chroma_db(collection_name)
         with self.track_upload_cost():
             pairs = self.screen_chunks(
@@ -360,7 +311,6 @@ class FilesEmbeddings:
         collection_name: str,
         file_name: str,
         progress: ProgressCallback | None = None,
-        law: str | None = None,
         safety_check: bool = True,
     ) -> int:
         """Re-embed one file and update its chunks in place with Chroma's update_documents().
@@ -375,12 +325,9 @@ class FilesEmbeddings:
         if they were stored before, they are deleted.
 
         Args:
-            collection_name: Collection to update, e.g. "law_docs".
-            file_name: PDF file name inside data_dir (e.g. "englisch_vvg.pdf"),
-                or a full path to the file.
+            collection_name: Collection to update, e.g. "profile_docs".
+            file_name: PDF file name inside data_dir (e.g. "cv.pdf"), or a full path to the file.
             progress: Optional progress(done, total) callback, called after each batch of chunks.
-            law: Law name stored with each chunk of the law collection, e.g. "StGB"
-                (default: guessed from the file name). Ignored for other collections.
             safety_check: Check chunks for prompt injection before embedding (default
                 True); False stores every chunk unchecked.
 
@@ -391,7 +338,7 @@ class FilesEmbeddings:
         vector_store = self.load_chroma_db(collection_name)
         name = os.path.basename(file_path)
 
-        new_splits = self.split_for(collection_name, file_path, law)
+        new_splits = self.split_pdf(file_path)
 
         # IDs currently stored for this file (matched by the "source" metadata).
         old_ids = set(vector_store.get(where={"source": file_path})["ids"])
@@ -420,7 +367,6 @@ class FilesEmbeddings:
         collection_name: str,
         file_name: str,
         progress: ProgressCallback | None = None,
-        law: str | None = None,
         safety_check: bool = True,
     ) -> int:
         """Add a new PDF to an existing collection without touching what's already there.
@@ -430,12 +376,10 @@ class FilesEmbeddings:
         replace a file whose contents have changed.
 
         Args:
-            collection_name: Collection to add to, e.g. "law_docs".
-            file_name: PDF file name inside data_dir (e.g. "new_policy.pdf"),
+            collection_name: Collection to add to, e.g. "profile_docs".
+            file_name: PDF file name inside data_dir (e.g. "certificate.pdf"),
                 or a full path to the file.
             progress: Optional progress(done, total) callback, called after each batch of chunks.
-            law: Law name stored with each chunk of the law collection, e.g. "StGB"
-                (default: guessed from the file name). Ignored for other collections.
             safety_check: Check chunks for prompt injection before embedding (default
                 True); False stores every chunk unchecked.
 
@@ -452,7 +396,7 @@ class FilesEmbeddings:
             self.last_blocked_chunks = []
             return 0
 
-        new_splits = self.split_for(collection_name, file_path, law)
+        new_splits = self.split_pdf(file_path)
         with self.track_upload_cost():
             pairs = self.screen_chunks(
                 list(zip(self.make_chunk_ids(file_path, new_splits), new_splits)), safety_check
@@ -470,7 +414,7 @@ class FilesEmbeddings:
         embed_into_chroma() afterwards to fill it again.
 
         Args:
-            collection_name: Collection to empty, e.g. "law_docs".
+            collection_name: Collection to empty, e.g. "profile_docs".
 
         Returns:
             Number of chunks that were deleted.
