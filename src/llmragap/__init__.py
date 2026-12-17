@@ -1,1 +1,1 @@
-"""A candidate's personal RAG agent for hiring managers: answers from the candidate's CV and documents (Chroma + BM25), evaluated with DeepEval."""
+"""A candidate's personal RAG agent for hiring managers: answers from the candidate's CV and documents (semantic + BM25 search), served by a FastAPI chat API."""

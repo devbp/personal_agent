@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
 
 # Virtual environments
 .venv
@@ -12,17 +13,22 @@ wheels/
 # Local credentials
 .env
 
-# Example data (PDFs etc.)
-example_data/
+# Your PDFs (CV, certificates, ...): build_index.py reads them; never published
+documents/
 
-# Chroma vector database
+# React frontend: packages and build output
+frontend/node_modules/
+frontend/dist/
+
+# Snapshot of your documents for the chat API (CV text + embeddings). Kept out of git so a
+# public repository doesn't publish your CV; `vercel deploy` (CLI) still uploads it. For
+# Git-connected Vercel deployments, remove this line and commit it (private repo only).
+src/llmragap/data/profile_index.json
+
+# Vercel CLI project link
+.vercel/
+
+# Data of earlier versions (Chroma database, chat memory); safe to delete
 chroma_langchain_db/
 chroma.sqlite3
-
-# Chat memory (LangGraph SqliteSaver): users' conversations
 chat_memory.sqlite*
-
-# DeepEval run artifacts
-.deepeval/
-
-eval_data/

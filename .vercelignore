@@ -1,0 +1,30 @@
+# Files the Vercel CLI must NOT upload. The CLI reads only this file, not .gitignore.
+
+# Secrets and local environments
+.env
+.env.*
+!.env.example
+.venv/
+.vscode/
+.pytest_cache/
+
+# Your PDFs stay on your computer; the chat API reads the uploaded snapshot
+# src/llmragap/data/profile_index.json instead.
+documents/
+
+# Built or installed by Vercel itself
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.py[oc]
+
+# Not needed online
+tests/
+make.bat
+src/llmragap/exercise.py
+src/llmragap/build_index.py
+
+# Data of earlier versions
+chroma_langchain_db/
+chroma.sqlite3
+chat_memory.sqlite*

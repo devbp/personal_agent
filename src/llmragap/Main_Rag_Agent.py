@@ -6,14 +6,18 @@ about the candidate (CANDIDATE_NAME in .env) using one search tool:
 The system prompt is in agent.md. Middleware blocks jailbreak and prompt-injection
 attempts before the agent runs (beforegaurdrail.py).
 
-Storage and search are in files_embeddings.py. Run from the command line to ask sample
-questions against the documents already uploaded:
+There is no conversation memory: every question is answered on its own.
+
+The documents are searched through profile_index.ProfileIndex, the JSON snapshot that
+build_index.py writes from the PDFs. Run from the command line to ask sample questions:
     uv run python src/llmragap/Main_Rag_Agent.py [semantic|keyword|hybrid]
 """
 
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Protocol
 
 from dotenv import find_dotenv, load_dotenv
 from langchain.agents import create_agent
@@ -22,26 +26,28 @@ from langchain.chat_models import init_chat_model
 from langchain.tools import tool
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.outputs import LLMResult
-from langgraph.checkpoint.base import BaseCheckpointSaver
 
+from llmragap.app_config import (
+    AGENT_MODEL,
+    DEFAULT_CHUNKS_RETRIEVED,
+    DEFAULT_SELECTION_MODE,
+    PROFILE_COLLECTION,
+    SEARCH_MODES,
+)
 from llmragap.beforegaurdrail import SafeGuardMiddleware
 from llmragap.safeguard import SafeGuard
 
-# Storage and search live in files_embeddings.py; these names are re-exported here
-# so `from llmragap.Main_Rag_Agent import FilesEmbeddings, ...` keeps working.
-from llmragap.files_embeddings import (  # noqa: F401
-    DATA_DIR,
-    DEFAULT_CHUNKS_RETRIEVED,
-    DEFAULT_SELECTION_MODE,
-    PERSIST_DIR,
-    PROFILE_COLLECTION,
-    SEARCH_MODES,
-    FilesEmbeddings,
-)
-
 load_dotenv(find_dotenv())  # OPENROUTER_API_KEY and CANDIDATE_NAME from the project .env
+
+
+class DocumentSearch(Protocol):
+    """What the agent needs from the document store (profile_index.ProfileIndex)."""
+
+    def search(
+        self, collection_name: str, query: str, selection_mode: str, chunks_retrieved: int
+    ) -> list[Document]: ...
 
 # The person the agent answers questions about, as it should be named in answers.
 CANDIDATE_NAME = os.getenv("CANDIDATE_NAME", "").strip() or "the candidate"
@@ -88,9 +94,8 @@ class ChatCostCallback(BaseCallbackHandler):
 class RagAgent:
     """The candidate's personal agent for hiring managers (rules in agent.md):
 
-    - questions about the candidate -> searches the candidate's documents, answers with citations
+    - questions about the candidate -> searches the candidate's documents, answers in plain text
     - job descriptions              -> lists matching evidence and gaps per requirement
-    - follow-ups                    -> reworks its previous answer without a new search
     - anything else                 -> refuses with a fixed message; never answers from its own knowledge
     """
 
@@ -100,41 +105,34 @@ class RagAgent:
 
     def __init__(
         self,
-        files_embeddings: FilesEmbeddings,
+        documents: DocumentSearch,
         selection_mode: str = DEFAULT_SELECTION_MODE,
-        model: str = "openrouter:openai/gpt-4o-mini",
+        model: str = f"openrouter:{AGENT_MODEL}",
         chunks_retrieved: int = DEFAULT_CHUNKS_RETRIEVED,
         require_search: bool = False,
         use_guard: bool = True,
-        checkpointer: BaseCheckpointSaver | None = None,
         candidate_name: str = CANDIDATE_NAME,
     ):
-        """chunks_retrieved: how many chunks each search tool call returns.
+        """documents: the document store (a ProfileIndex).
+        chunks_retrieved: how many chunks each search tool call returns.
 
         candidate_name: who the agent answers questions about (default: CANDIDATE_NAME
         from .env); it is put into the system prompt.
 
-        checkpointer: conversation memory. With one, use chat(question, thread_id): the
-        agent keeps each thread's messages (questions, tool calls, retrieved passages,
-        answers) itself, so only the new question is sent. Without one (evaluation,
-        command line), every invoke() is a fresh single-question run.
-
-        use_guard=True checks every new question for jailbreaks and prompt injection
+        use_guard=True checks every question for jailbreaks and prompt injection
         (SafeGuardMiddleware) before the agent runs.
 
         require_search=True forces at least one search tool call before every answer
-        (used by the evaluation, where every question is about the documents). The chat
-        keeps it False so off-topic questions are refused, and follow-ups like
-        "shorten that" are answered, without a search."""
+        (for tests where every question is about the documents). The chat keeps it False
+        so off-topic questions are refused without a search."""
         if selection_mode not in SEARCH_MODES:
             raise ValueError(f"selection_mode must be one of {SEARCH_MODES}, got {selection_mode!r}")
-        self.files = files_embeddings
+        self.files = documents
         self.selection_mode = selection_mode
         self.model = model
         self.chunks_retrieved = chunks_retrieved
         self.require_search = require_search
         self.guard = SafeGuard() if use_guard else None
-        self.checkpointer = checkpointer
         self.candidate_name = candidate_name
         # str.replace, not str.format: the prompt may contain other braces.
         self.system_prompt = self.PROMPT_TEMPLATE.replace("{candidate_name}", candidate_name)
@@ -152,13 +150,15 @@ class RagAgent:
         Pages are stored 0-based (see load_pdf_pages), so add 1 to match the page number
         a PDF viewer shows.
         """
-        file = os.path.basename(doc.metadata.get("source", "unknown document"))
+        # Split on both separators: a Windows path must work on Linux (e.g. Vercel) too.
+        file = re.split(r"[\\/]", str(doc.metadata.get("source", "unknown document")))[-1]
         page = doc.metadata.get("page")
         return f"{file}, p. {page + 1}" if isinstance(page, int) else file
 
     @classmethod
     def passage_text(cls, doc: Document) -> str:
-        """One passage as the agent sees it: its citation, then the text."""
+        """One passage as the agent sees it: its source (for the agent only; answers don't
+        show it, see agent.md), then the text."""
         return f"Source: ({cls.citation(doc)})\n{doc.page_content}"
 
     @classmethod
@@ -172,8 +172,8 @@ class RagAgent:
         """Create the LangChain agent with its search tool over the candidate's documents."""
 
         # response_format="content_and_artifact": the tool returns (text for the agent, the chunks).
-        # The agent only sees the text; the chat page and the evaluation read the chunks
-        # (ToolMessage.artifact), e.g. to show them with their scores.
+        # The agent only sees the text; the chunks (ToolMessage.artifact) are there for
+        # debugging and tests. The chat API returns neither, only the answer.
 
         @tool(parse_docstring=True, response_format="content_and_artifact")
         def search_profile_docs(query: str) -> tuple[str, list[Document]]:
@@ -217,38 +217,17 @@ class RagAgent:
             tools=[search_profile_docs],
             system_prompt=self.system_prompt,
             middleware=middleware,
-            checkpointer=self.checkpointer,
         )
 
-    def chat(self, question: str, thread_id: str, callbacks: list | None = None) -> list[BaseMessage]:
-        """Ask a question in a remembered conversation; return only this turn's new messages
-        (the question, tool calls, tool results, the answer last).
+    def invoke(self, question: str, callbacks: list | None = None) -> dict:
+        """Answer one question (no memory of earlier ones) and return the full result:
+        "messages" holds the question, the tool calls and results, and the answer last.
 
-        thread_id: one conversation; the checkpointer stores its messages under this id.
-        If the run fails, the messages it added are removed again, so a half-finished turn
-        (e.g. a tool call without its result) can't break the next question in the thread.
+        callbacks: e.g. [ChatCostCallback()] to count the model calls' tokens and cost.
         """
-        if self.checkpointer is None:
-            raise ValueError("chat() needs a RagAgent created with a checkpointer.")
-        config = {"configurable": {"thread_id": thread_id}, "callbacks": callbacks or []}
-        before = len(self.thread_messages(thread_id))
-        try:
-            messages = self.agent.invoke({"messages": [HumanMessage(question)]}, config)["messages"]
-        except Exception:
-            added = self.thread_messages(thread_id)[before:]
-            if added:
-                self.agent.update_state(config, {"messages": [RemoveMessage(id=m.id) for m in added]})
-            raise
-        return messages[before:]
-
-    def thread_messages(self, thread_id: str) -> list[BaseMessage]:
-        """Every message the checkpointer holds for a conversation (empty for a new one)."""
-        state = self.agent.get_state({"configurable": {"thread_id": thread_id}})
-        return state.values.get("messages", [])
-
-    def invoke(self, question: str) -> dict:
-        """Run the agent and return the full result, including tool calls and tool outputs."""
-        return self.agent.invoke({"messages": [{"role": "user", "content": question}]})
+        return self.agent.invoke(
+            {"messages": [HumanMessage(question)]}, config={"callbacks": callbacks or []}
+        )
 
     def ask(self, question: str) -> str:
         """Run the agent and return only its final answer."""
@@ -269,11 +248,11 @@ class RagAgent:
 
 
 if __name__ == "__main__":
-    files = FilesEmbeddings()
+    from llmragap.profile_index import ProfileIndex  # the snapshot the deployed chat API searches
 
-    # Documents are uploaded on the settings page; warn if the collection is still empty.
-    if files.load_chroma_db(PROFILE_COLLECTION)._collection.count() == 0:
-        print(f"Note: '{PROFILE_COLLECTION}' is empty. Upload the CV on the settings page.")
+    files = ProfileIndex()
+    if not len(files):
+        print("Note: the document snapshot is empty. Run: python -m llmragap.build_index")
 
     selection_mode = RagAgent.ask_selection_mode()
     print(f"Using {selection_mode} search. Answering about {CANDIDATE_NAME}.")
